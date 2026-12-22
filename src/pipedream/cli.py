@@ -1,173 +1,118 @@
-"""Command-line interface: compile, run, and explain pipelines."""
-
+"""pipedream check | test | promote"""
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
-from . import passes, schema, table
-from .compiler import Compiler, load_pipeline, save_pipeline
-from .errors import PipeDreamError
-from .ir import (
-    Aggregate,
-    Classify,
-    Derive,
-    Filter,
-    Join,
-    Limit,
-    LoadCsv,
-    LoadInline,
-    Pipeline,
-    Rename,
-    Select,
-    Sort,
-    Step,
-)
-from .llm import DEFAULT_MODEL
-from .runtime import get_executor
+from .cases import run_cases
+from .llm import AnthropicLLM, Recording, StaleRecording
+from .process import Spec, check
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
-def _load_or_compile(path: str, model: str, use_cache: bool) -> Pipeline:
-    """Load IR from a .json file, or compile source from any other file."""
-    if path.endswith(".json"):
-        return passes.analyze(load_pipeline(path))
-    return Compiler(model=model).compile_file(path, use_cache=use_cache)
+def process_files(paths: list[str]) -> list[Path]:
+    out: list[Path] = []
+    for p in map(Path, paths):
+        out += sorted(p.glob("*.md")) if p.is_dir() else [p]
+    return out
 
 
-def _describe(step: Step) -> str:
-    if isinstance(step, LoadCsv):
-        return f"load CSV {step.path!r}"
-    if isinstance(step, LoadInline):
-        return "load inline data"
-    if isinstance(step, Select):
-        return f"select [{', '.join(step.columns)}] from {step.input}"
-    if isinstance(step, Filter):
-        return f"filter {step.input} where {step.predicate}"
-    if isinstance(step, Derive):
-        return f"derive {step.column} = {step.expr} from {step.input}"
-    if isinstance(step, Aggregate):
-        by = ", ".join(step.group_by) if step.group_by else "(all rows)"
-        aggs = ", ".join(f"{a.func}({a.column or '*'}) as {a.output}" for a in step.aggregations)
-        return f"aggregate {step.input} by [{by}] -> {aggs}"
-    if isinstance(step, Join):
-        return f"join {step.left} {step.how} {step.right} on [{', '.join(step.on)}]"
-    if isinstance(step, Sort):
-        order = "desc" if step.descending else "asc"
-        return f"sort {step.input} by [{', '.join(step.by)}] {order}"
-    if isinstance(step, Limit):
-        return f"limit {step.input} to {step.count} rows"
-    if isinstance(step, Rename):
-        pairs = ", ".join(f"{r.source}->{r.target}" for r in step.renames)
-        return f"rename in {step.input}: {pairs}"
-    if isinstance(step, Classify):
-        return f"classify {step.input} -> {step.column} in [{', '.join(step.labels)}] (LLM)"
-    return step.op
+def recording_path(path: Path, spec: Spec) -> Path:
+    return path.parent / "recordings" / f"{spec.name}.json"
 
 
-def render_plan(pipeline: Pipeline) -> str:
-    lines = [f"pipeline: {pipeline.name}"]
-    for i, step in enumerate(passes.execution_order(pipeline), start=1):
-        marker = " *" if step.id == pipeline.output_id() else "  "
-        lines.append(f"{marker}{i:>2}. {step.id}: {_describe(step)}")
-    lines.append(f"output: {pipeline.output_id()}")
-    out_schema = _safe_output_schema(pipeline)
-    if out_schema is not None and out_schema.known:
-        cols = ", ".join(f"{c.name}:{c.dtype}" for c in out_schema.columns)
-        lines.append(f"schema: {cols}")
-    return "\n".join(lines)
+def cmd_check(args) -> int:
+    bad = 0
+    for path in process_files(args.paths):
+        try:
+            problems = check(Spec.load(path))
+        except Exception as e:
+            problems = [str(e)]
+        print(f"{'✓' if not problems else '✗'} {path}")
+        for p in problems:
+            print(f"    {p}")
+        bad += bool(problems)
+    return 1 if bad else 0
 
 
-def _safe_output_schema(pipeline: Pipeline):
-    """Inferred output schema, or None if it can't be determined."""
-    try:
-        return schema.infer_schemas(pipeline).get(pipeline.output_id())
-    except Exception:  # noqa: BLE001 - explain should never hard-fail on schema
-        return None
+def cmd_test(args) -> int:
+    failed = skipped = 0
+    for path in process_files(args.paths):
+        spec = Spec.load(path)
+        if problems := check(spec):
+            print(f"✗ {spec.name}: fix `pipedream check` problems first")
+            for p in problems:
+                print(f"    {p}")
+            failed += 1
+            continue
+        rec = recording_path(path, spec)
+        if args.live:
+            llm = Recording(rec, AnthropicLLM(args.model))
+        elif rec.exists():
+            llm = Recording(rec)
+        else:
+            print(f"- {spec.name}: no recording — run `pipedream test --live {path}` once")
+            skipped += 1
+            continue
+        try:
+            report = run_cases(spec, llm)
+        except StaleRecording as e:
+            print(f"✗ {spec.name}: {e}")
+            failed += 1
+            continue
+        print(report.render())
+        if args.live:
+            if report.ok:
+                llm.save(args.model)
+                print(f"  recorded → {rec}")
+            else:
+                print("  not recorded: cases failed")
+        failed += not report.ok
+    if args.strict and skipped:
+        print(f"{skipped} process(es) have no recording (--strict)")
+        return 1
+    return 1 if failed else 0
 
 
-def cmd_compile(args: argparse.Namespace) -> int:
-    pipeline = Compiler(model=args.model, max_repairs=args.max_repairs).compile_file(
-        args.source, use_cache=not args.no_cache
-    )
-    if args.out:
-        save_pipeline(pipeline, args.out)
-        print(f"compiled {args.source} -> {args.out}")
-    else:
-        print(pipeline.model_dump_json(indent=2))
+def cmd_promote(args) -> int:
+    from .promote import promote
+    tool_map = json.loads(Path(args.tool_map).read_text()) if args.tool_map else {}
+    p = promote(args.session, args.out, AnthropicLLM(args.model), tool_map)
+    print(f"{p.path}  ({p.kept} calls kept, {p.dropped} pruned) — draft, {len(p.review)} review item(s):")
+    for item in p.review:
+        print(f"  - {item}")
     return 0
-
-
-def cmd_explain(args: argparse.Namespace) -> int:
-    pipeline = _load_or_compile(args.input, args.model, not args.no_cache)
-    print(render_plan(pipeline))
-    return 0
-
-
-def cmd_run(args: argparse.Namespace) -> int:
-    pipeline = _load_or_compile(args.input, args.model, not args.no_cache)
-    result = get_executor().run(pipeline)
-    if args.limit is not None:
-        result = table.head(result, args.limit)
-    if args.out:
-        table.write_csv(result, args.out)
-        print(f"wrote {result.num_rows} rows -> {args.out}")
-    else:
-        print(table.render(result))
-    return 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="pipedream",
-        description="Compile and run natural-language data pipelines.",
-    )
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Claude model id.")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_compile = sub.add_parser("compile", help="Compile pipeline source to IR.")
-    p_compile.add_argument("source", help="Path to a .pipe (natural-language) file.")
-    p_compile.add_argument("-o", "--out", help="Write IR JSON to this path.")
-    p_compile.add_argument("--no-cache", action="store_true", help="Bypass the compile cache.")
-    p_compile.add_argument(
-        "--max-repairs",
-        type=int,
-        default=2,
-        help="Times the model may retry to fix a pipeline that fails validation.",
-    )
-    p_compile.set_defaults(func=cmd_compile)
-
-    p_explain = sub.add_parser("explain", help="Show the execution plan for a pipeline.")
-    p_explain.add_argument("input", help="A .pipe source file or a .json IR file.")
-    p_explain.add_argument("--no-cache", action="store_true")
-    p_explain.set_defaults(func=cmd_explain)
-
-    p_run = sub.add_parser("run", help="Execute a pipeline and print the result.")
-    p_run.add_argument("input", help="A .pipe source file or a .json IR file.")
-    p_run.add_argument("--limit", type=int, help="Only print the first N rows.")
-    p_run.add_argument("-o", "--out", help="Write the result to this CSV path.")
-    p_run.add_argument("--no-cache", action="store_true")
-    p_run.set_defaults(func=cmd_run)
-
-    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        return args.func(args)
-    except PipeDreamError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except FileNotFoundError as exc:
-        print(f"error: file not found: {exc.filename}", file=sys.stderr)
-        return 1
-    except KeyError as exc:
-        # e.g. a missing key from one of the registries.
-        print(f"error: {exc.args[0] if exc.args else exc}", file=sys.stderr)
-        return 1
+    ap = argparse.ArgumentParser(prog="pipedream",
+                                 description="Processes written in markdown, run by a model, proven by cases.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("check", help="statically check process files")
+    c.add_argument("paths", nargs="+")
+    c.set_defaults(fn=cmd_check)
+
+    t = sub.add_parser("test", help="run each process's cases, interpreted then compiled")
+    t.add_argument("paths", nargs="+")
+    t.add_argument("--live", action="store_true", help="call the model and (re)record responses")
+    t.add_argument("--strict", action="store_true", help="fail if a process has no recording")
+    t.add_argument("--model", default=DEFAULT_MODEL)
+    t.set_defaults(fn=cmd_test)
+
+    p = sub.add_parser("promote", help="turn a Claude Code session into a draft process")
+    p.add_argument("session")
+    p.add_argument("-o", "--out", default="processes")
+    p.add_argument("--tool-map", help='JSON file, e.g. {"Bash": "shell.run"}')
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.set_defaults(fn=cmd_promote)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())
+if __name__ == "__main__":
+    sys.exit(main())

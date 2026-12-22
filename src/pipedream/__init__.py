@@ -1,30 +1,9 @@
-"""PipeDream: an LLM-based compiler and runtime for data pipelines.
+"""PipeDream: processes written in markdown, run by a model, proven by cases."""
+from .cases import Report, run_cases
+from .llm import LLM, AnthropicLLM, Recording, StaleRecording
+from .process import Case, Spec, check, check_contracts
+from .runtime import DraftSpec, PermissionDenied, Runtime, RunResult, Store, Tool
 
-Author a pipeline in plain English; the compiler frontend (Claude) turns it into
-a typed, executor-agnostic IR, deterministic passes validate and optimize it,
-and the runtime lowers it to SQL and executes it on DuckDB.
-"""
-
-from __future__ import annotations
-
-from .compiler import Compiler, load_pipeline, parse_pipeline, save_pipeline
-from .errors import CompileError, ExecutionError, ExpressionError, PipeDreamError
-from .ir import Pipeline
-from .runtime import available, get_executor
-
-__version__ = "0.1.0"
-
-__all__ = [
-    "Compiler",
-    "Pipeline",
-    "load_pipeline",
-    "parse_pipeline",
-    "save_pipeline",
-    "get_executor",
-    "available",
-    "CompileError",
-    "ExecutionError",
-    "ExpressionError",
-    "PipeDreamError",
-    "__version__",
-]
+__all__ = ["AnthropicLLM", "Case", "DraftSpec", "LLM", "PermissionDenied", "Recording", "Report",
+           "RunResult", "Runtime", "Spec", "StaleRecording", "Store", "Tool", "check",
+           "check_contracts", "run_cases"]
