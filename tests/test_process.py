@@ -1,37 +1,62 @@
+import shutil
+
 import pytest
 
-from fakes import INVOICE
+from fakes import SKILL
 from pipedream.process import Spec, check, check_contracts, contract_names
 
 
-def load(tmp_path, text, name="p.md"):
-    p = tmp_path / name
-    p.write_text(text)
-    return Spec.load(p)
+def copy_skill(tmp_path, edit=None, name="invoice-triage"):
+    d = tmp_path / name
+    shutil.copytree(SKILL, d, ignore=shutil.ignore_patterns("recordings"))
+    for file, old, new in edit or []:
+        p = d / file
+        assert old in p.read_text(), (file, old)
+        p.write_text(p.read_text().replace(old, new))
+    return d
 
 
-def test_example_process_parses():
-    spec = Spec.load(INVOICE)
+def test_example_skill_loads():
+    spec = Spec.load(SKILL)
+    assert spec.name == "invoice-triage" and spec.description.startswith("Book an incoming invoice")
+    assert spec.tools == ["files.read", "http.request"]
     assert [s.judgment for s in spec.steps] == [False, True, False]
-    assert spec.tools == ["pdf.read", "sheets.append"] and spec.writes == ["sheets.append"]
-    assert "ref" in spec.tool_docs["pdf.read"]
-    assert [c.title for c in spec.cases][2] == "Unknown vendor goes to review and writes nothing"
-    assert spec.cases[3].expect.violations == ["amount > 0"]
+    assert spec.hosts == ["sheets.googleapis.com"] and spec.secrets == ["SHEETS_TOKEN", "SHEET_ID"]
+    assert spec.files_read == ["/inbox/"]
+    assert len(spec.cases) == 4 and spec.cases[3].expect.violations == ["amount > 0"]
     assert check(spec) == []
 
 
-def test_cases_and_notes_do_not_change_step_hashes(tmp_path):
-    text = INVOICE.read_text()
-    base = load(tmp_path, text, "a.md")
-    more = load(tmp_path, text + "\n## Notes\n\n- 2026-12-22: evicted step 1\n", "b.md")
+def test_only_the_steps_section_is_hashed(tmp_path):
+    base = Spec.load(copy_skill(tmp_path / "a"))
+    more = Spec.load(copy_skill(tmp_path / "b", [
+        ("SKILL.md", "# Invoice triage\n", "# Invoice triage\n\nSome new intro prose.\n"),
+        ("cases.md", "# Cases", "# Cases\n\nMore notes.")]))
     assert [s.hash for s in base.steps] == [s.hash for s in more.steps]
 
 
 def test_editing_a_step_invalidates_it_and_later_steps(tmp_path):
-    text = INVOICE.read_text()
-    a = load(tmp_path, text, "a.md")
-    b = load(tmp_path, text.replace("treating spelling", "treating case, spelling"), "b.md")
+    a = Spec.load(copy_skill(tmp_path / "a"))
+    b = Spec.load(copy_skill(tmp_path / "b", [("SKILL.md", "treating spelling", "treating case, spelling")]))
     assert [x.hash == y.hash for x, y in zip(a.steps, b.steps)] == [True, False, False]
+
+
+@pytest.mark.parametrize("edit, error", [
+    (("SKILL.md", "name: invoice-triage", "name: Invoice_Triage"), "lowercase"),
+    (("SKILL.md", "name: invoice-triage", "name: other-name"), "must match the folder"),
+    (("SKILL.md", "description: Book", "summary: Book"), "description"),
+    (("process.yaml", "output:", "outputs:"), "needs `output`"),
+])
+def test_skill_rules(tmp_path, edit, error):
+    with pytest.raises(ValueError, match=error):
+        Spec.load(copy_skill(tmp_path, [edit]))
+
+
+def test_plain_skill_without_process_yaml_is_not_runnable(tmp_path):
+    d = copy_skill(tmp_path)
+    (d / "process.yaml").unlink()
+    with pytest.raises(ValueError, match="plain skill"):
+        Spec.load(d)
 
 
 def test_contracts():
@@ -39,53 +64,30 @@ def test_contracts():
     assert check_contracts(["amount > 0", "status in ['booked', 'review']"], env) == []
     assert check_contracts(["amount > 10"], env) == ["amount > 10"]
     assert contract_names("due >= received and amount > 0") == {"due", "received", "amount"}
-
-
-@pytest.mark.parametrize("expr", ["__import__('os')", "amount.real > 0", "x[0] > 1", "len(x) > 0"])
-def test_contracts_reject_calls_attributes_subscripts(expr):
-    with pytest.raises(ValueError):
-        check_contracts([expr], {"amount": 1, "x": [1]})
-    with pytest.raises(ValueError):
-        contract_names(expr)
+    for bad in ["__import__('os')", "amount.real > 0", "x[0] > 1", "len(x) > 0"]:
+        with pytest.raises(ValueError):
+            contract_names(bad)
 
 
 def test_check_finds_problems(tmp_path):
-    spec = load(tmp_path, """---
-name: broken
-tools: [a.read]
-writes: [b.write]
-output: { x: int }
-ensures: [y > 0, len(x) > 1]
----
-1. Use `c.call` to get x.
-
-## Cases
-
-### one
-```yaml
-tools: { b.write: 1 }
-expect: { output: { z: 1 }, writes: [{ d.write: {} }], violations: [nope] }
-```
-""")
-    problems = "\n".join(check(spec))
-    for fragment in ["`b.write` is in `writes` but not in `tools`",
-                     "step 1 uses `c.call`",
-                     "contract `y > 0` uses ['y']",
-                     "contract `len(x) > 1`: ",
-                     "fixture for `b.write`, which is not a read tool",
-                     "expects `z`, which is not an output field",
-                     "expects a write to `d.write`",
-                     "expects violation `nope`"]:
+    d = copy_skill(tmp_path, [
+        ("SKILL.md", "allowed-tools: files.read http.request", "allowed-tools: files.read"),
+        ("SKILL.md", "`references/vendors.md`", "`references/suppliers.md`"),
+        ("SKILL.md", "${SHEETS_TOKEN}", "${OTHER_TOKEN}"),
+        ("process.yaml", "- amount > 0", "- amount > 0\n  - len(amount) > 1"),
+        ("cases.md", "/inbox/a.txt: ", "/secrets/a.txt: "),
+    ])
+    problems = "\n".join(check(Spec.load(d)))
+    for fragment in ["step 3 uses `http.request`, which is not in `allowed-tools`",
+                     "step 2 reads `references/suppliers.md`, which is not in the skill folder",
+                     "step 3 uses ${OTHER_TOKEN}, which is not in `secrets`",
+                     "`hosts` is set but `http.request` is not in `allowed-tools`",
+                     "contract `len(amount) > 1`",
+                     "`/secrets/a.txt` is not under `files.read`"]:
         assert fragment in problems, fragment
 
 
-def test_process_without_cases_fails_check(tmp_path):
-    spec = load(tmp_path, "---\nname: x\noutput: { y: int }\n---\n1. Set `y` to 1.\n")
-    assert any("no cases" in p for p in check(spec))
-
-
-def test_bad_frontmatter(tmp_path):
-    with pytest.raises(ValueError, match="output"):
-        load(tmp_path, "---\nname: x\n---\n1. step\n")
-    with pytest.raises(ValueError, match="unknown output types"):
-        load(tmp_path, "---\nname: x\noutput: { y: money }\n---\n1. step\n")
+def test_skill_without_cases_fails_check(tmp_path):
+    d = copy_skill(tmp_path)
+    (d / "cases.md").unlink()
+    assert any("no cases" in p for p in check(Spec.load(d)))

@@ -1,0 +1,12 @@
+# What makes the invoice-triage skill a runnable, provable process.
+trigger: { event: invoice.received }
+output: { vendor: str, amount: Decimal, due: date, status: str }
+ensures:
+  - amount > 0
+  - due >= received
+  - status in ['booked', 'review']
+hosts: [sheets.googleapis.com]
+files:
+  read: [/inbox/]
+secrets: [SHEETS_TOKEN, SHEET_ID]
+jit_after: 3

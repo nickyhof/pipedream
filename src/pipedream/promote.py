@@ -1,16 +1,18 @@
-"""Turn an interactive Claude Code session into a draft process.
+"""Turn an interactive Claude Code session into a draft skill.
 
-    session.jsonl ─► parse ─► prune ─► distill (LLM) ─► process.md  (status: draft)
+    session.jsonl ─► parse ─► prune ─► distill (model) ─► .claude/skills/<name>/  (draft)
 
-  parse    Pair every tool call with its result, in order, with the prompts around them.
-  prune    Deterministic: drop errored calls, calls the user rejected or interrupted,
-           bookkeeping, and exact retries (keep the last).
-  distill  The model writes numbered steps, output schema and proposed contracts,
-           citing the session calls behind each step.
-  case     The session itself becomes the first case under `## Cases`: its inputs,
-           the read results as fixtures, the writes it made, the output it reached.
-  review   Written as `status: draft` with a `## Review` checklist. The runtime
-           refuses drafts; `pipedream test` runs them.
+  parse      Tool calls paired with results, with the prompts around them.
+  prune      Deterministic: drop errored, rejected/interrupted, bookkeeping, retried calls.
+  distill    The model writes the steps, output and contracts, citing session calls.
+  references Files the session read that the steps rely on are copied into references/.
+  case       The session becomes the first case: its files as fixtures, its writes, its output.
+  policy     hosts, files.read and secrets are derived from the steps and fixtures.
+  review     REVIEW.md lists what a person must confirm; process.yaml says `status: draft`.
+
+Claude Code's Read, Write and WebFetch map onto files.read, files.write and
+http.request. Anything else (MCP tools, Bash) has no equivalent until the steps
+describe it with a primitive; those show up as review items.
 """
 from __future__ import annotations
 
@@ -20,15 +22,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field
 
 from .llm import LLM
-from .process import Spec, named_tools
+from .process import PRIMITIVES, SECRET_REF, Spec, named_tools
 
 REJECT_MARKERS = ("doesn't want to proceed", "tool use was rejected", "[Request interrupted")
 BOOKKEEPING = {"TodoWrite", "Task", "Agent"}
+BUILTIN = {"Read": "files.read", "Write": "files.write", "WebFetch": "http.request"}
 
 
 # ─────────────────────────── parse ──────────────────────────────
@@ -45,7 +49,7 @@ class Call:
 
 @dataclass
 class Event:
-    kind: str                      # "user" | "assistant" | "call"
+    kind: str
     text: str = ""
     call: Call | None = None
 
@@ -53,6 +57,7 @@ class Event:
 @dataclass
 class Session:
     path: str
+    cwd: str = ""
     events: list[Event] = field(default_factory=list)
 
     @property
@@ -72,13 +77,14 @@ def _result(content: Any) -> Any:
 
 
 def parse_transcript(path: str | Path) -> Session:
-    """Claude Code session JSONL: one message per line. Unknown lines are skipped."""
+    """Claude Code session JSONL, one message per line; unknown lines are skipped."""
     s, calls = Session(str(path)), {}
     for line in Path(path).read_text().splitlines():
         try:
             obj = json.loads(line)
         except ValueError:
             continue
+        s.cwd = s.cwd or obj.get("cwd", "")
         if obj.get("type") not in ("user", "assistant") or obj.get("isSidechain") or obj.get("isMeta"):
             continue
         msg = obj.get("message") or {}
@@ -93,7 +99,7 @@ def parse_transcript(path: str | Path) -> Session:
                 if role == "user" and txt.startswith("[Request interrupted"):
                     if s.calls:
                         s.calls[-1].rejected = True
-                elif not (role == "user" and txt.startswith("<")):     # skip command/hook wrappers
+                elif not (role == "user" and txt.startswith("<")):
                     s.events.append(Event(role, txt))
             elif t == "tool_use":
                 c = Call(b.get("id", f"c{len(calls)}"), b.get("name", "?"), b.get("input") or {})
@@ -105,8 +111,6 @@ def parse_transcript(path: str | Path) -> Session:
                     c.rejected = True
     return s
 
-
-# ─────────────────────────── prune ──────────────────────────────
 
 def prune(session: Session) -> tuple[list[Call], list[tuple[Call, str]]]:
     last = {(c.name, json.dumps(c.input, sort_keys=True)): c.id for c in session.calls}
@@ -121,11 +125,23 @@ def prune(session: Session) -> tuple[list[Call], list[tuple[Call, str]]]:
 
 
 def map_tool(name: str, tool_map: dict[str, str]) -> str | None:
-    """`mcp__server__tool` → `server.tool`; built-ins need an explicit mapping."""
-    if name in tool_map:
-        return tool_map[name]
-    m = re.match(r"^mcp__([^_].*?)__(.+)$", name)
-    return f"{m.group(1)}.{m.group(2)}" if m else None
+    """Session tool → runtime tool. Read/Write/WebFetch map to primitives; others need --tool-map."""
+    return tool_map.get(name) or BUILTIN.get(name)
+
+
+def repo_path(file_path: str, cwd: str) -> str | None:
+    """Absolute session path → `/repo/relative` path, if it's inside the session's repo."""
+    try:
+        rel = Path(file_path).resolve().relative_to(Path(cwd).resolve()) if cwd else None
+    except ValueError:
+        return None
+    return "/" + rel.as_posix() if rel else None
+
+
+def file_text(result: Any) -> str:
+    """Claude Code's Read returns `cat -n` style text; strip the line numbers."""
+    text = result if isinstance(result, str) else json.dumps(result)
+    return "\n".join(re.sub(r"^\s*\d+\t", "", line) for line in text.splitlines()) + "\n"
 
 
 # ─────────────────────────── distill ────────────────────────────
@@ -135,16 +151,15 @@ class DistilledStep(BaseModel):
     judgment: bool = False
     evidence: list[str] = Field(default_factory=list)
     set: dict[str, Any] = Field(default_factory=dict)
-    state: dict[str, Any] = Field(default_factory=dict)
     halt: bool = False
 
 
 class Distilled(BaseModel):
     name: str
+    description: str
     trigger: dict[str, Any]
     inputs: dict[str, Any]
-    initial_state: dict[str, Any] = Field(default_factory=dict)
-    writes: list[str] = Field(default_factory=list)
+    references: dict[str, str] = Field(default_factory=dict)   # references/<name> ← repo path read in session
     output: dict[str, str]
     ensures: list[str]
     steps: list[DistilledStep]
@@ -152,29 +167,32 @@ class Distilled(BaseModel):
     open_questions: list[str] = Field(default_factory=list)
 
 
-DISTILL_SYSTEM = """You turn an interactive agent session into a production process
-for a markdown runtime. The session is exploration; the process is what should
-happen every time the trigger fires. Return JSON only:
+DISTILL_SYSTEM = """You turn an interactive agent session into a skill that runs on
+its own. The session is exploration; the skill is what should happen every time
+the trigger fires. The skill can only use these tools:
+  files.read   — relative paths read the skill's own folder (references/…),
+                 paths starting with / read the repository
+  files.write  — repository paths starting with /
+  http.request — HTTPS; write secrets as ${NAME} placeholders, never values
+Return JSON only:
 {
-  "name": kebab-case,
-  "trigger": {"event": str, "filter": str|null},
-  "inputs": {field: example value}       — what the trigger payload provides,
-  "initial_state": {...}                 — persistent data the session relied on,
-  "writes": [runtime tool names that have side effects],
+  "name": kebab-case, "description": one sentence: what it does and when to use it,
+  "trigger": {"event": str},
+  "inputs": {field: example value from the session},
+  "references": {"vendors.md": "/repo/path/the/session/read"}  — files the steps
+                should read from the skill's references/ folder,
   "output": {field: "str"|"int"|"float"|"bool"|"Decimal"|"date"|"datetime"},
   "ensures": [predicates over inputs+output: comparisons, and/or/not, literals, in],
-  "steps": [{"text": one step in plain prose, naming tools in `backticks` with ONLY
-                     the runtime names given; add "[judgment]" if it needs discretion
-                     every time (fuzzy matching, classification, wording),
+  "steps": [{"text": one step in plain prose, naming tools in `backticks`; add
+                     "[judgment]" if it needs discretion every time,
              "judgment": bool, "evidence": [ids of the calls it is based on],
-             "set": {context vars the step produced, with their session values},
-             "state": {...}, "halt": false}],
-  "dropped": [{"what": ..., "why": ...}],
-  "open_questions": [...]
+             "set": {context vars it produced, with session values}, "halt": false}],
+  "dropped": [{"what": ..., "why": ...}], "open_questions": [...]
 }
-Every step cites evidence; never invent calls. Prefer what the user corrected or
-confirmed over what the agent first tried. Drop steps the trigger makes
-unnecessary. Values must be JSON (dates as ISO strings, money as decimal strings)."""
+Every step cites evidence. Prefer what the user corrected or confirmed over what
+the agent first tried. Drop steps the trigger makes unnecessary. If the session
+used a tool with no equivalent, describe the step with http.request and add an
+open question. Values must be JSON (dates as ISO strings, money as decimal strings)."""
 
 
 def condense(session: Session, kept: list[Call], dropped: list, names: dict) -> str:
@@ -187,8 +205,11 @@ def condense(session: Session, kept: list[Call], dropped: list, names: dict) -> 
         elif e.call and e.call.id in ids:
             res = json.dumps(e.call.result, default=str)
             res = res if len(res) <= 600 else res[:600] + " …"
-            lines.append(f"CALL {e.call.id} {e.call.name} (runtime: {names.get(e.call.name) or 'UNMAPPED'}) "
-                         f"{json.dumps(e.call.input)} → {res}")
+            args = dict(e.call.input)
+            if "file_path" in args and (rp := repo_path(args["file_path"], session.cwd)):
+                args["file_path"] = rp
+            lines.append(f"CALL {e.call.id} {e.call.name} (as: {names.get(e.call.name) or 'no equivalent'}) "
+                         f"{json.dumps(args)} → {res}")
     if dropped:
         lines.append(f"\n({len(dropped)} calls pruned: " + ", ".join(sorted({w for _, w in dropped})) + ")")
     return "\n".join(lines)
@@ -196,68 +217,9 @@ def condense(session: Session, kept: list[Call], dropped: list, names: dict) -> 
 
 # ─────────────────────────── render ─────────────────────────────
 
-def session_case(d: Distilled, kept: list[Call], names: dict, tools: list[str]) -> dict:
-    """The session as a case: its inputs, read results as fixtures, its writes, its output."""
-    cited = [c for c in kept if any(c.id in s.evidence for s in d.steps)]
-    fixtures, writes, ctx = {}, [], dict(d.inputs)
-    for c in cited:
-        rn = names.get(c.name)
-        if rn in d.writes:
-            writes.append({rn: c.input})
-        elif rn in tools:
-            fixtures[rn] = c.result
-    for st in d.steps:
-        ctx.update(st.set)
-        if st.halt:
-            break
-    case = {"input": d.inputs, "tools": fixtures,
-            "expect": {"output": {k: ctx[k] for k in d.output if k in ctx}, "writes": writes}}
-    if d.initial_state:
-        case["state"] = d.initial_state
-    return case
-
-
-def review_items(d: Distilled, kept: list[Call], names: dict) -> list[str]:
-    items, by_id = [], {c.id: c for c in kept}
-    for i, st in enumerate(d.steps, 1):
-        if not st.evidence:
-            items.append(f"Step {i} cites no session evidence — was it inferred?")
-        for cid in st.evidence:
-            if cid not in by_id:
-                items.append(f"Step {i} cites `{cid}`, which isn't in the pruned session")
-                continue
-            rn = names.get(by_id[cid].name)
-            if not rn:
-                items.append(f"Step {i} is based on `{by_id[cid].name}`, which has no runtime tool — "
-                             f"map it with --tool-map or rewrite the step")
-            elif rn not in named_tools(st.text):
-                items.append(f"Step {i} is based on a `{rn}` call but doesn't make one; intended?")
-    items += [f"Contract `{e}` was proposed by the distiller — confirm it" for e in d.ensures]
-    items += [f"Dropped: {x.get('what')} — {x.get('why')}" for x in d.dropped]
-    items += [f"Open question: {q}" for q in d.open_questions]
-    items.append("The case below is the session itself. Add cases for paths it didn't take "
-                 "(other branches, bad input) before activating.")
-    return items
-
-
-def render(d: Distilled, session_path: str, tool_docs: dict[str, str], items: list[str], case: dict) -> str:
-    meta = {"name": d.name, "status": "draft",
-            "promoted_from": f"{Path(session_path).name} @ {datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}",
-            "trigger": d.trigger, "tools": tool_docs, "writes": [w for w in d.writes if w in tool_docs],
-            "output": d.output, "ensures": d.ensures}
-    fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=None, width=88, allow_unicode=True)
-    steps = [f"{i}. {st.text.strip()}" + (" [judgment]" if st.judgment and "[judgment]" not in st.text else "")
-             for i, st in enumerate(d.steps, 1)]
-    case_yaml = yaml.safe_dump(case, sort_keys=False, default_flow_style=None, width=88, allow_unicode=True)
-    return (f"---\n{fm}---\n" + "\n".join(steps) +
-            "\n\n## Review\n\nResolve each item, then set `status: active`.\n\n" +
-            "\n".join(f"- [ ] {x}" for x in items) +
-            f"\n\n## Cases\n\n### Recorded session\n```yaml\n{case_yaml}```\n")
-
-
 @dataclass
 class Promotion:
-    path: Path
+    dir: Path
     review: list[str]
     kept: int
     dropped: int
@@ -269,22 +231,89 @@ def promote(session_path: str | Path, out_dir: str | Path, llm: LLM,
     kept, dropped = prune(session)
     names = {c.name: map_tool(c.name, tool_map or {}) for c in kept}
 
-    table = "\n".join(f"  {k} → {v or 'UNMAPPED (do not use; raise an open question)'}" for k, v in names.items())
-    raw = llm.complete(DISTILL_SYSTEM, f"Runtime tool names:\n{table}\n\n# Session\n"
-                                       f"{condense(session, kept, dropped, names)}")
+    raw = llm.complete(DISTILL_SYSTEM, "# Session\n" + condense(session, kept, dropped, names))
     d = Distilled.model_validate_json(re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip())
 
-    # The allowlist comes from what the prose calls, not from what the session did.
-    used = sorted({t for st in d.steps for t in named_tools(st.text)} & {v for v in names.values() if v})
-    first_call = {names[c.name]: c for c in reversed(kept) if names.get(c.name)}
-    tool_docs = {t: "Args: " + (", ".join(first_call[t].input) or "none") for t in used}
-    case = session_case(d, kept, names, used)
+    cited = [c for c in kept if any(c.id in s.evidence for s in d.steps)]
+    available = PRIMITIVES | {v for v in names.values() if v}
+    tools = sorted({t for st in d.steps for t in named_tools(st.text)} & available)
+    text = "\n".join(st.text for st in d.steps)
 
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{d.name}.md"
-    items = review_items(d, kept, names)
-    path.write_text(render(d, str(session_path), tool_docs, items, case))
-    if len(Spec.load(path).steps) != len(d.steps):
-        raise ValueError(f"{path}: rendered step count differs from the distilled steps")
-    return Promotion(path, items, len(kept), len(dropped))
+    # Files the session read: those mapped into references/ are copied, other repo files become fixtures.
+    reads = {repo_path(c.input.get("file_path", ""), session.cwd): file_text(c.result)
+             for c in cited if c.name == "Read"}
+    reads.pop(None, None)
+    references = {n: reads[p] for n, p in d.references.items() if p in reads}
+    fixtures = {p: t for p, t in reads.items() if p not in d.references.values()}
+
+    # The session as a case.
+    ctx = dict(d.inputs)
+    for st in d.steps:
+        ctx.update(st.set)
+        if st.halt:
+            break
+    writes, unmapped = [], []
+    for c in cited:
+        rn = names.get(c.name)
+        if c.name == "Write" and (rp := repo_path(c.input.get("file_path", ""), session.cwd)):
+            writes.append({"files.write": {"path": rp, "text": c.input.get("content", "")}})
+        elif rn and rn not in PRIMITIVES:
+            writes.append({rn: c.input})
+        elif not rn:
+            unmapped.append(c)
+    case = {"input": d.inputs, "files": fixtures,
+            "expect": {"output": {k: ctx[k] for k in d.output if k in ctx}}}
+    if not unmapped:
+        case["expect"]["writes"] = writes
+
+    # Policy, derived from what the steps say and the fixtures need.
+    hosts = sorted({urlparse(u).hostname for u in re.findall(r"https://[^\s`\"']+", text)} - {None})
+    secrets = sorted(set(SECRET_REF.findall(text)))
+    read_dirs = sorted({"/" + p.strip("/").split("/")[0] + "/" for p in fixtures})
+
+    items = []
+    by_id = {c.id: c for c in kept}
+    for i, st in enumerate(d.steps, 1):
+        if not st.evidence:
+            items.append(f"Step {i} cites no session evidence — was it inferred?")
+        for cid in st.evidence:
+            if cid not in by_id:
+                items.append(f"Step {i} cites `{cid}`, which isn't in the pruned session")
+    for c in unmapped:
+        items.append(f"The session used `{c.name}`, which has no equivalent here. Check the step that "
+                     f"replaces it, then add its expected writes to the case")
+    for n, p in d.references.items():
+        if p not in reads:
+            items.append(f"references/{n} should come from `{p}`, which the session didn't read — add it by hand")
+    items.append(f"Permissions derived from the steps: hosts {hosts or 'none'}, secrets {secrets or 'none'}, "
+                 f"files.read {read_dirs or 'none'} — confirm each")
+    items += [f"Contract `{e}` was proposed — confirm it" for e in d.ensures]
+    items += [f"Dropped: {x.get('what')} — {x.get('why')}" for x in d.dropped]
+    items += [f"Open question: {q}" for q in d.open_questions]
+    items.append("The case is the session itself. Add cases for paths it didn't take (other branches, "
+                 "bad input) before setting `status: active`.")
+
+    skill = Path(out_dir) / d.name
+    (skill / "references").mkdir(parents=True, exist_ok=True)
+    dump = lambda x: yaml.safe_dump(x, sort_keys=False, default_flow_style=None, width=88, allow_unicode=True)
+    steps = [f"{i}. {st.text.strip()}" + (" [judgment]" if st.judgment and "[judgment]" not in st.text else "")
+             for i, st in enumerate(d.steps, 1)]
+    (skill / "SKILL.md").write_text(
+        "---\n" + dump({"name": d.name, "description": d.description, "allowed-tools": " ".join(tools)}) +
+        f"---\n# {d.name}\n\n{d.description}\n\n## Steps\n\n" + "\n".join(steps) + "\n")
+    proc = {"status": "draft",
+            "promoted_from": f"{Path(session_path).name} @ {datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}",
+            "trigger": d.trigger, "output": d.output, "ensures": d.ensures}
+    proc |= {k: v for k, v in [("hosts", hosts), ("secrets", secrets)] if v}
+    if read_dirs:
+        proc["files"] = {"read": read_dirs}
+    (skill / "process.yaml").write_text(dump(proc))
+    (skill / "cases.md").write_text("# Cases\n\n### Recorded session\n```yaml\n" + dump(case) + "```\n")
+    for n, body in references.items():
+        (skill / "references" / n).write_text(body)
+    (skill / "REVIEW.md").write_text("# Review\n\nResolve each item, then set `status: active` in "
+                                     "process.yaml and delete this file.\n\n" +
+                                     "\n".join(f"- [ ] {x}" for x in items) + "\n")
+    if len(Spec.load(skill).steps) != len(d.steps):
+        raise ValueError(f"{skill}: rendered step count differs from the distilled steps")
+    return Promotion(skill, items, len(kept), len(dropped))

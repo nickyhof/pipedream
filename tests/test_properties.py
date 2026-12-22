@@ -21,9 +21,9 @@ def random_invoice(rng):
     return vendor, total, due
 
 
-def test_compiled_runs_match_interpreted_runs():
+def test_compiled_runs_match_interpreted_runs(tmp_path):
     rng = random.Random(7)
-    jit, ref = Env(jit_after=2), Env(jit_after=10**9)
+    jit, ref = Env(tmp_path / "jit", jit_after=2), Env(tmp_path / "ref", jit_after=10**9)
     for _ in range(50):
         inv = random_invoice(rng)
         a, b = jit.fire(*inv), ref.fire(*inv)
@@ -33,9 +33,9 @@ def test_compiled_runs_match_interpreted_runs():
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_every_write_belongs_to_a_committed_booked_run(seed):
+def test_every_write_belongs_to_a_committed_booked_run(tmp_path, seed):
     rng = random.Random(seed)
-    env, booked = Env(), []
+    env, booked = Env(tmp_path), []
     for i in range(60):
         if i > 5 and rng.random() < 0.1:
             env.plant(3, BAD_STEP3)                                     # sabotage the JIT
@@ -43,4 +43,4 @@ def test_every_write_belongs_to_a_committed_booked_run(seed):
         if r.ok and r.output["status"] == "booked":
             booked.append([r.output["vendor"], str(r.output["amount"]), str(r.output["due"])])
         assert env.sheet == booked, (i, r)
-    assert all(row[0] in VENDORS for row in env.sheet)                 # only canonical names reach the sheet
+    assert all(row[0] in VENDORS for row in env.sheet)

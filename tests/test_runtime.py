@@ -2,32 +2,35 @@ from datetime import date
 
 import pytest
 
-from fakes import BAD_STEP3, INVOICE, NAIVE_STEP1, InvoiceLLM
+from fakes import BAD_STEP3, NAIVE_STEP1, SKILL, FakeTransport, InvoiceLLM
 from pipedream.process import Spec
 from pipedream.runtime import DraftSpec, PermissionDenied, Runtime, Tool, ToolGate, validate_compiled
 
-VENDORS = {"vendors": ["Acme Corp", "Globex"]}
+ENV = {"SHEETS_TOKEN": "tok", "SHEET_ID": "sheet"}
 
 
 class Env:
-    def __init__(self, llm=None, jit_after=2):
-        self.sheet, self.pdfs = [], {}
-        self.llm = llm or InvoiceLLM()
-        self.runtime = Runtime(self.llm, [
-            Tool("pdf.read", lambda ref: dict(self.pdfs[ref])),
-            Tool("sheets.append", lambda row: self.sheet.append(row)),   # effect via spec `writes`
-        ])
-        spec = Spec.load(INVOICE)
+    """The invoice skill in production mode, against a temporary repo and a fake network."""
+
+    def __init__(self, tmp_path, llm=None, jit_after=2):
+        self.root, self.n = tmp_path, 0
+        (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
+        self.llm, self.net = llm or InvoiceLLM(), FakeTransport()
+        self.runtime = Runtime(self.llm, root=tmp_path, env=ENV, transport=self.net)
+        spec = Spec.load(SKILL)
         spec.jit_after = jit_after
         self.spec = self.runtime.register(spec)
         self.store = self.runtime.stores[spec.name]
-        self.store.commit_state(VENDORS)
 
     def fire(self, vendor="Globex", total="480.00", due="2027-01-10"):
-        ref = f"{len(self.pdfs)}.pdf"
-        self.pdfs[ref] = {"vendor": vendor, "total": total, "due": due}
-        return self.runtime.dispatch("email.received", {
-            "has_attachment": True, "attachment": ref, "received": date(2026, 12, 19)})[0]
+        self.n += 1
+        (self.root / "inbox" / f"{self.n}.txt").write_text(f"Vendor: {vendor}\nTotal: {total}\nDue: {due}\n")
+        return self.runtime.dispatch("invoice.received", {"attachment": f"/inbox/{self.n}.txt",
+                                                          "received": date(2026, 12, 19)})[0]
+
+    @property
+    def sheet(self):
+        return self.net.rows
 
     def compiled(self, n):
         return bool(self.store.row(self.spec.steps[n - 1].hash)["code"])
@@ -36,45 +39,45 @@ class Env:
         self.store.set_code(self.spec.steps[n - 1].hash, code)
 
 
-def test_interpret_then_compile_cuts_tokens_to_judgment():
-    env = Env()
+def test_interpret_then_compile_cuts_tokens_to_judgment(tmp_path):
+    env = Env(tmp_path)
     cold = env.fire()
     env.fire()
     warm = env.fire("ACME Inc.", "75.00")
     assert cold.steps == "I J I" and warm.steps == "C J C"
     assert warm.output["vendor"] == "Acme Corp"
-    assert warm.tokens == 150 and cold.tokens == 950        # only the judgment step costs tokens
-    assert not env.compiled(2)                              # judgment is never compiled
+    assert warm.tokens == 250 and cold.tokens == 1050      # only the judgment step costs tokens
+    assert not env.compiled(2)
     assert len(env.sheet) == 3
 
 
-def test_halt_writes_nothing():
-    env = Env()
+def test_halt_writes_nothing(tmp_path):
+    env = Env(tmp_path)
     r = env.fire("Initech")
     assert r.steps == "I J" and r.output["status"] == "review" and env.sheet == []
 
 
-def test_crashing_compiled_step_is_evicted_mid_run():
-    env = Env(InvoiceLLM(step1_code=NAIVE_STEP1))
+def test_crashing_compiled_step_is_evicted_mid_run(tmp_path):
+    env = Env(tmp_path, InvoiceLLM(step1_code=NAIVE_STEP1))
     env.fire(), env.fire()
     assert env.compiled(1)
-    r = env.fire(total="$1,200.50")                         # naive code can't parse "$"
+    r = env.fire(total="$1,200.50")
     assert r.steps == "I* J C" and r.evicted == [1]
     assert str(r.output["amount"]) == "1200.50"
 
 
-def test_blame_lands_on_the_bad_compiled_step_despite_judgment_noise():
-    env = Env()
+def test_blame_lands_on_the_bad_compiled_step_despite_judgment_noise(tmp_path):
+    env = Env(tmp_path)
     env.fire(), env.fire()
     env.plant(3, BAD_STEP3)
     r = env.fire()
-    assert r.steps == "C J C → I R I"                       # step 2 replayed, not re-asked
+    assert r.steps == "C J C → I R I"
     assert r.evicted == [3] and env.compiled(1) and not env.compiled(3)
     assert r.output["status"] == "booked" and len(env.sheet) == 3
 
 
-def test_bad_input_keeps_compiled_code_and_writes_nothing():
-    env = Env()
+def test_bad_input_keeps_compiled_code_and_writes_nothing(tmp_path):
+    env = Env(tmp_path)
     env.fire(), env.fire()
     r = env.fire(total="-5.00")
     assert r.output is None and r.violations == ["amount > 0"]
@@ -82,11 +85,10 @@ def test_bad_input_keeps_compiled_code_and_writes_nothing():
     assert env.compiled(1) and env.compiled(3) and len(env.sheet) == 2
 
 
-def test_compile_must_reproduce_recorded_runs():
-    env = Env(InvoiceLLM(step1_code=NAIVE_STEP1))
-    env.fire(total="$9.99"), env.fire()                     # a "$" run is on record
-    assert not env.compiled(1)                              # naive code fails replay → not installed
-    assert env.compiled(3)
+def test_compile_must_reproduce_recorded_runs(tmp_path):
+    env = Env(tmp_path, InvoiceLLM(step1_code=NAIVE_STEP1))
+    env.fire(total="$9.99"), env.fire()
+    assert not env.compiled(1) and env.compiled(3)
 
 
 def test_gate_allowlist_and_journal():
@@ -99,9 +101,7 @@ def test_gate_allowlist_and_journal():
     gate.call("w", {"x": 1})
     gate.rollback(mark)
     gate.call("w", {"x": 2})
-    assert log == []
-    gate.flush()
-    assert log == [2]
+    assert log == [] and gate.flush() == [] and log == [2]
 
 
 @pytest.mark.parametrize("code", [
@@ -115,11 +115,8 @@ def test_unsafe_or_misshapen_code_is_rejected(code):
         validate_compiled(code)
 
 
-def test_drafts_and_missing_tools_are_refused(tmp_path):
-    p = tmp_path / "d.md"
-    p.write_text(INVOICE.read_text().replace("name: invoice-triage", "name: x\nstatus: draft"))
-    rt = Runtime(InvoiceLLM(), [Tool("pdf.read", lambda ref: {}), Tool("sheets.append", lambda row: 0)])
+def test_drafts_are_refused(tmp_path):
+    spec = Spec.load(SKILL)
+    spec.status = "draft"
     with pytest.raises(DraftSpec):
-        rt.register(p)
-    with pytest.raises(ValueError, match="sheets.append"):
-        Runtime(InvoiceLLM(), [Tool("pdf.read", lambda ref: {})]).register(INVOICE)
+        Runtime(InvoiceLLM(), root=tmp_path).register(spec)

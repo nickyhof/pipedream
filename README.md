@@ -1,26 +1,25 @@
 # PipeDream
 
-Write a process in markdown. A model runs it. The harness proves it works.
+Write a process as a skill. A model runs it. The harness proves it works.
 
-A process is one markdown file: numbered steps in plain English, contracts the
-result must satisfy, and cases that say what the right answer is. There is no
-code to write. PipeDream interprets each step with Claude, compiles the steps
-that behave the same every time into Python, and runs every case twice to prove
-both the model and the compiled code get it right.
+A process is an [Agent Skills](https://agentskills.io/specification) folder in
+the repo: numbered steps in plain English, the contracts a result must satisfy,
+and cases that say what the right answer is. There is no code to write and no
+server to run. PipeDream interprets each step with Claude, compiles the steps
+that behave the same every time, and runs every case twice to prove both the
+model and the compiled code get it right.
+
+Because it's a standard skill in `.claude/skills/`, the same folder is what
+Claude Code loads while you explore interactively and what PipeDream runs in
+production.
 
 ```
-  processes/invoice-triage.md
-  ┌─────────────────────────────┐
-  │ frontmatter: tools, output, │      pipedream test
-  │   contracts                 │  ─────────────────────▶  pass 1: model interprets every step
-  │ 1. Read the PDF …           │                          compile the stable steps
-  │ 2. Match the vendor … [judg]│                          pass 2: compiled steps + model for judgment
-  │ 3. Append a row …           │                          every case must pass both
-  │ ## Cases                    │
-  │   known vendor → booked     │      CI replays a recording of the model's
-  │   unknown → review, no write│      responses: no API key, no network,
-  │   negative → rejected       │      and it fails if anything changed
-  └─────────────────────────────┘
+.claude/skills/invoice-triage/
+  SKILL.md         standard skill: name, description, allowed-tools, steps
+  process.yaml     output, contracts, hosts, files, secrets
+  cases.md         what "right" means, one YAML block per case
+  references/      context the steps read (here: the vendor list)
+  recordings/      recorded model responses; CI replays them
 ```
 
 ## Quickstart
@@ -28,169 +27,165 @@ both the model and the compiled code get it right.
 ```bash
 pip install -e ".[dev]"
 
-pipedream check processes/          # static: tools, contracts, cases all consistent
-pipedream test processes/           # replay recorded runs (offline)
+pipedream check                 # static: tools, permissions, contracts, cases all consistent
+pipedream test                  # replay recorded runs (offline, no API key)
 
 export ANTHROPIC_API_KEY=sk-ant-...
-pipedream test --live processes/    # run against Claude and record; commit processes/recordings/
+pipedream test --live           # run against Claude, record, then commit recordings/
 ```
 
-Output (this run used the scripted model from the tests; a live run looks the same):
+Both commands default to `.claude/skills`. Output (here from the scripted model
+the tests use; a live run looks the same):
 
 ```
 invoice-triage — 4 case(s) · compiled steps 1, 3 · judgment 2
   ✓ Known vendor is booked                             interpreted [I J I]   compiled [C J C]
-  ✓ Name variant matches the canonical vendor          interpreted [I J I]   compiled [C J C]
+  ✓ Name variant matches the listed vendor             interpreted [I J I]   compiled [C J C]
   ✓ Unknown vendor goes to review and writes nothing   interpreted [I J]     compiled [C J]
   ✓ Negative total is rejected with no side effects    interpreted [I J I]   compiled [C J C → I R I]
-  tokens: interpreted 3,450 · compiled 1,400 (-59%)
+  tokens: interpreted 3,850 · compiled 1,800 (-53%)
 ```
 
-In the compiled pass only the judgment step calls the model, except for the
-rejected case: when compiled steps run into a broken contract, the harness
-re-runs them on the model (`→ I R I`) to tell bad code from bad input.
+`I` interpreted · `J` judgment (always the model) · `C` compiled · `I*` compiled
+step failed, model took over · `R` replayed while checking blame. In the
+compiled pass only judgment calls the model, except where compiled steps hit a
+broken contract and are re-run on the model to tell bad code from bad input.
 
-`I` interpreted · `J` judgment (always the model) · `C` compiled ·
-`I*` compiled step failed, model took over · `R` replayed while checking blame.
+## Writing a skill
 
-## Writing a process
+See [`.claude/skills/invoice-triage`](.claude/skills/invoice-triage) for a complete one.
 
-See [`processes/invoice-triage.md`](processes/invoice-triage.md) for a complete one.
+**`SKILL.md`** is a normal skill. The numbered list under `## Steps` is the
+process. Name tools in `backticks`; name the variables each step sets with the
+output field names; tag a step `[judgment]` when it needs discretion every time
+(fuzzy matching, classification, wording). Judgment steps are never compiled.
 
 ```markdown
 ---
 name: invoice-triage
-trigger: { event: email.received, filter: has_attachment }
-tools:
-  pdf.read: "Read an attached PDF invoice. Args: ref."
-  sheets.append: "Append one row to the AP sheet. Args: row (list of strings)."
-writes: [sheets.append]
-output: { vendor: str, amount: Decimal, due: date, status: str }
-ensures:
-  - amount > 0
-  - status in ['booked', 'review']
+description: Book an incoming invoice to the AP sheet if it's from a known vendor, otherwise send it to review.
+allowed-tools: files.read http.request
 ---
-1. Read the attached PDF with `pdf.read`. Set `vendor`, `amount` and `due`.
-2. Match `vendor` against `state.vendors`. If none matches, set `status`
-   to "review" and stop. [judgment]
-3. Append `[vendor, amount, due]` with `sheets.append`. Set `status` to "booked".
+## Steps
 
-## Cases
-
-### Unknown vendor goes to review and writes nothing
-```yaml
-input: { has_attachment: true, attachment: c.pdf, received: 2026-12-19 }
-state: { vendors: [Acme Corp, Globex] }
-tools:
-  pdf.read: { vendor: Initech, total: "300.00", due: "2027-02-01" }
-expect:
-  output: { status: review }
-  writes: []
-```
+1. Read the invoice at `attachment` with `files.read`. Set `vendor`, `amount` and `due`.
+2. Read `references/vendors.md` with `files.read` and match `vendor` against it.
+   If none matches, set `status` to "review" and stop. [judgment]
+3. Append the row with `http.request`: POST to
+   `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/AP!A:C:append`
+   with the header `Authorization: Bearer ${SHEETS_TOKEN}`. Set `status` to "booked".
 ```
 
-| Frontmatter | Meaning |
+**`process.yaml`** is what makes the skill runnable:
+
+| Key | Meaning |
 | --- | --- |
-| `name` | Process name. Recordings are saved as `recordings/<name>.json` next to the file. |
-| `tools` | The only tools the process may call. A list, or a map of name → description the model sees. |
-| `writes` | Tools with side effects. Their calls are held back and run only if the whole run passes. |
 | `output` | Result fields and types: `str int float bool Decimal date datetime`. |
-| `ensures` | Contracts over the trigger input and the output: comparisons, `and/or/not`, arithmetic, `in`, list literals. |
+| `ensures` | Contracts over the input and output: comparisons, `and/or/not`, arithmetic, `in`, list literals. |
+| `hosts` | The only hosts `http.request` may reach (HTTPS only). |
+| `files.read` / `files.write` | Repo folders (from `/`) the primitives may read or write. The skill's own folder is always readable. |
+| `secrets` | Environment variables steps may use as `${NAME}`. |
 | `trigger` | `event` (and optional `filter` key) for `Runtime.dispatch`. Write `event`, not `on`: YAML reads `on` as `true`. |
-| `jit_after` | Successful runs before a step is compiled in production. Default 3. |
-| `status` | `draft` processes can be tested but not run in production. |
+| `jit_after` | Successful runs before a step compiles in production. Default 3. |
+| `status` | `draft` skills can be tested but not run in production. |
 
-**Steps.** A numbered list. Name tools in `backticks`, and name the variables
-each step sets using the output field names. Tag a step `[judgment]` when it
-needs discretion every time (fuzzy matching, classification, wording): it is
-never compiled. Steps end at the first `##` heading, so cases and notes never
-affect them.
-
-**Cases.** Under `## Cases`, each `### title` is followed by a YAML block:
+**`cases.md`** holds `### title` headings, each followed by a YAML block:
 
 | Key | Meaning |
 | --- | --- |
 | `input` | The trigger payload. |
-| `state` | Persistent state at the start of the run. |
-| `tools` | Canned response for each read tool. |
+| `files` | Repo files (`/path` → text) that `files.read` sees. The skill's own files are read for real. |
+| `http` | Responses for reads, keyed `"GET https://…"`. |
 | `expect.output` | Output fields that must match. Quote money and dates: `"1200.50"`. |
-| `expect.writes` | The exact writes that must be committed, in order. `[]` proves nothing was written. |
+| `expect.writes` | The committed writes, in order. Listed fields must match; `[]` proves nothing was written. |
 | `expect.violations` | Contracts that must fail, for cases that should be rejected. |
+
+## Tools: three primitives
+
+Skills touch the world only through three tools built into the runtime:
+
+| Tool | Reads | Writes |
+| --- | --- | --- |
+| `files.read` | The skill folder (`references/…`), and repo paths under `files.read`. | — |
+| `files.write` | — | Repo paths under `files.write`, never inside `.claude/`. |
+| `http.request` | `GET`/`HEAD` to `hosts`. | Any other method to `hosts`. |
+
+- **Writes are held.** `files.write` and non-GET requests are queued during the
+  run and only made if the whole run passes its schema and contracts. A
+  rejected run changes nothing.
+- **Secrets never reach the model.** Steps write `${SHEETS_TOKEN}`. The model,
+  prompts, stored traces and recordings only ever contain the placeholder; the
+  value is substituted when the request is actually sent, and scrubbed from
+  anything that comes back.
+- **Paths are resolved before they're checked**, so `/inbox/../secrets` is
+  refused, not matched as `/inbox/`.
+
+Extra tools can still be passed to `Runtime(tools=[...])` if a skill needs one,
+but the aim is that everything is expressible with these three plus the skill's
+references.
 
 ## How the proof works
 
-1. **`pipedream check`** reads the file without running anything: tools named
-   in steps are declared, contracts parse and use known names, case fixtures
-   and expectations refer to real tools, outputs and contracts, and there is at
-   least one case.
+1. **`pipedream check`** reads the skill without running it: Agent Skills rules
+   (name matches the folder, description present), tools named in steps are in
+   `allowed-tools`, secrets are declared, referenced files exist, contracts parse,
+   and case fixtures and expectations fit the declared permissions and outputs.
 2. **`pipedream test`, pass 1.** The model interprets every step of every case.
-   Each must produce the expected output and writes, or the expected violations.
 3. **Compile.** Each non-judgment step is compiled from pass 1's successful runs.
-   The code is installed only if it reproduces every one of those runs, given the
-   same tool results.
-4. **Pass 2.** Every case runs again with the compiled steps. It must still pass.
-   A compiled step that crashes is evicted mid-run; one that breaks a contract is
-   found by re-running only the compiled steps on the model and evicted.
-5. **Recordings.** `--live` saves every model response. Without `--live`, the
-   test replays them, with no network. If a step, a case or the runtime changes,
-   a prompt changes, and replay fails as stale instead of quietly passing.
-
-So the markdown says what to do and what "right" means, and the harness shows
-the model does it and the compiled code agrees, on every case, on every commit.
+   The code is installed only if, given the same tool reads, it reproduces every
+   recorded run: the same result *and* the same writes.
+4. **Pass 2.** Every case runs again with compiled steps and must still pass.
+5. **Recordings.** `--live` saves every model response, keyed by the exact
+   prompt. Without `--live` they're replayed offline. If a step, case, reference
+   or the runtime changes, a prompt changes and replay fails as stale.
 
 ## Running in production
 
-Production tools are yours; the process only names them.
-
 ```python
-from pipedream import AnthropicLLM, Runtime, Tool
+from pipedream import AnthropicLLM, Runtime
 
-runtime = Runtime(AnthropicLLM(), [
-    Tool("pdf.read", read_pdf),
-    Tool("sheets.append", append_row),        # held until the run passes: it's in `writes`
-])
-runtime.register("processes/invoice-triage.md")
-for result in runtime.dispatch("email.received", payload):
-    print(result)   # [C J C]  tok=150  {"vendor": "Acme Corp", ...}
+runtime = Runtime(AnthropicLLM(), root=".")          # env vars supply ${SECRETS}
+runtime.register(".claude/skills/invoice-triage")
+for result in runtime.dispatch("invoice.received", {"attachment": "/inbox/a.txt", "received": today}):
+    print(result)   # [C J C]  tok=250  {"vendor": "Acme Corp", ...}
 ```
 
-Set `state: path/to/store.sqlite` in the frontmatter to keep state and
-compiled steps across restarts. Each step compiles after `jit_after`
-successful runs; editing a step recompiles that step and the ones after it.
+Set `state: path/to/store.sqlite` in `process.yaml` to keep state and compiled
+steps across restarts. Editing a step recompiles that step and the ones after it.
+Writes that fail when they're finally sent are reported in `result.write_errors`.
 
 ## Promoting a Claude Code session
 
 ```bash
-pipedream promote ~/.claude/projects/<project>/<session>.jsonl -o processes/
+pipedream promote ~/.claude/projects/<project>/<session>.jsonl
 ```
 
-Turns an interactive session into a draft process: errored, rejected and
-retried calls are pruned; Claude writes the steps and contracts, citing the
-session calls behind each one; and the session itself becomes the first case.
-The draft has a `## Review` checklist and can't run in production until you set
-`status: active`. `mcp__server__tool` names map to `server.tool`; built-ins like
-`Bash` need `--tool-map map.json`.
+Turns an interactive session into a draft skill in `.claude/skills/`. Errored,
+rejected and retried calls are pruned; Claude writes the steps and contracts,
+citing the session calls behind each; files the steps rely on are copied into
+`references/`; hosts, paths and secrets are derived from the steps; and the
+session becomes the first case. Claude Code's `Read`, `Write` and `WebFetch` map
+to the primitives; anything else (MCP tools, `Bash`) becomes a review item.
+`REVIEW.md` lists what to confirm before setting `status: active`.
 
 ## Layout
 
 ```
-processes/            markdown processes, with recordings/ beside them
+.claude/skills/        skills; the ones with a process.yaml are runnable
 src/pipedream/
-  process.py          file format, contracts, static check
-  runtime.py          interpreter, per-step JIT, blame, journaled writes, state
-  cases.py            two-pass case runner
-  llm.py              Anthropic backend; record/replay
-  promote.py          session → draft process
-  cli.py              pipedream check | test | promote
-tests/                harness tests (with a scripted model) and property tests
-DESIGN.md             why it works this way, and what is and isn't guaranteed
+  process.py           skill format, contracts, static check
+  primitives.py        files.read, files.write, http.request; secrets; policy
+  runtime.py           interpreter, per-step JIT, blame, held writes, state
+  cases.py             two-pass case runner
+  llm.py               Anthropic backend; record and replay
+  promote.py           session → draft skill
+  cli.py               pipedream check | test | promote
+tests/                 harness tests with a scripted model, policy and property tests
+DESIGN.md              why it works this way, what is and isn't guaranteed
 ```
 
 ## Status
 
-Experimental. Read [DESIGN.md](DESIGN.md) for the guarantees and limits.
-The example process has no recording yet; run `pipedream test --live
-processes/` once with an API key and commit `processes/recordings/`.
-
-The earlier version of PipeDream, which compiled plain English into a typed IR
-and ran it on DuckDB, is in the git history before this change.
+Experimental; see [DESIGN.md](DESIGN.md). The example skill has no recording
+yet: run `pipedream test --live` once with an API key and commit
+`.claude/skills/invoice-triage/recordings/`.

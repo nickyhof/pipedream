@@ -1,28 +1,17 @@
-"""Process files: markdown with YAML frontmatter, numbered steps, and test cases.
+"""Skills as processes.
 
-    ---
-    name: invoice-triage
-    trigger: { event: email.received }
-    tools:
-      pdf.read: "Read a PDF. Args: ref"
-      sheets.append: "Append a row. Args: row (list)"
-    writes: [sheets.append]
-    output: { vendor: str, amount: Decimal, status: str }
-    ensures: [amount > 0]
-    ---
-    1. Read the PDF with `pdf.read`. Set `vendor` and `amount`.
-    2. Match `vendor` against `state.vendors`. [judgment]
+A process is an Agent Skills folder (https://agentskills.io/specification):
 
-    ## Cases
+    .claude/skills/invoice-triage/
+      SKILL.md        standard skill: name, description, allowed-tools + numbered steps
+      process.yaml    what makes it runnable: output, contracts, hosts, files, secrets
+      cases.md        what "right" means: `### title` + a YAML block per case
+      references/     context the steps read with `files.read`
+      recordings/     recorded model responses, replayed by `pipedream test`
 
-    ### Known vendor is booked
-    ```yaml
-    input: { attachment: a.pdf }
-    tools: { pdf.read: { vendor: Acme Corp, total: "120.50" } }
-    expect: { output: { status: booked } }
-    ```
-
-Steps end at the first `##` heading, so cases and notes never change a step's hash.
+SKILL.md stays a valid skill, so interactive agents load the same folder.
+Steps are the numbered list under `## Steps`, or before the first `##` heading
+if there is no `## Steps` section. Other sections never change a step's hash.
 """
 from __future__ import annotations
 
@@ -42,19 +31,29 @@ from pydantic import BaseModel, ConfigDict, Field, create_model
 
 TYPES = {"str": str, "int": int, "float": float, "bool": bool,
          "Decimal": Decimal, "date": date, "datetime": datetime}
+PRIMITIVES = {"files.read", "files.write", "http.request"}
+SKILL_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+SECRET_REF = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 
 
 def sha(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:16]
 
 
+def frontmatter(text: str, where: str) -> tuple[dict, str]:
+    if not text.startswith("---"):
+        raise ValueError(f"{where}: missing YAML frontmatter")
+    _, fm, body = text.split("---", 2)
+    return yaml.safe_load(fm) or {}, body
+
+
 # ─────────────────────────── cases ──────────────────────────────
 
 class Expect(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    output: dict[str, Any] = Field(default_factory=dict)   # subset of fields that must match
+    output: dict[str, Any] = Field(default_factory=dict)   # listed fields must match
     violations: list[str] | None = None                    # contracts expected to fail
-    writes: list[dict[str, Any]] | None = None             # exact committed writes, in order
+    writes: list[dict[str, Any]] | None = None             # committed writes, in order; listed fields must match
 
 
 class Case(BaseModel):
@@ -62,23 +61,22 @@ class Case(BaseModel):
     title: str
     input: dict[str, Any] = Field(default_factory=dict)
     state: dict[str, Any] = Field(default_factory=dict)
-    tools: dict[str, Any] = Field(default_factory=dict)    # read tool → canned response
+    files: dict[str, str] = Field(default_factory=dict)    # "/repo/path" → text, for files.read
+    http: dict[str, Any] = Field(default_factory=dict)     # "GET https://…" → response, for http.request
+    tools: dict[str, Any] = Field(default_factory=dict)    # other tool → canned response
     expect: Expect = Field(default_factory=Expect)
 
 
 def parse_cases(text: str) -> list[Case]:
-    """`### title` followed by a ```yaml block, repeated."""
-    cases = []
-    for m in re.finditer(r"^###\s+(.+?)\s*\n+```ya?ml\n(.*?)^```", text, flags=re.M | re.S):
-        cases.append(Case(title=m.group(1), **(yaml.safe_load(m.group(2)) or {})))
-    return cases
+    return [Case(title=m.group(1), **(yaml.safe_load(m.group(2)) or {}))
+            for m in re.finditer(r"^###\s+(.+?)\s*\n+```ya?ml\n(.*?)^```", text, flags=re.M | re.S)]
 
 
 # ─────────────────────────── spec ───────────────────────────────
 
 @dataclass
 class Step:
-    index: int                    # 1-based
+    index: int
     text: str
     judgment: bool
     hash: str
@@ -87,60 +85,82 @@ class Step:
 @dataclass
 class Spec:
     name: str
-    path: str
-    status: str                   # "active" | "draft"
+    description: str
+    dir: Path
+    status: str
     trigger: dict
-    tools: list[str]
-    tool_docs: dict[str, str]     # optional description per tool, shown to the model
-    writes: list[str]             # tools with side effects: journaled, flushed at commit
+    tools: list[str]              # allowed-tools: primitives and any host-provided tools
+    tool_docs: dict[str, str]     # descriptions for host-provided tools
+    writes: list[str]             # host-provided tools with side effects
     output: dict[str, str]
     output_model: type[BaseModel]
     ensures: list[str]
+    hosts: list[str]              # http.request may only reach these
+    files_read: list[str]         # repo paths (from /) files.read may read, besides the skill folder
+    files_write: list[str]        # repo paths files.write may write
+    secrets: list[str]            # ${NAME} placeholders http.request may use
     budget: dict
     state_path: str | None
     jit_after: int
     steps: list[Step]
     cases: list[Case] = field(default_factory=list)
 
+    @property
+    def path(self) -> str:
+        return str(self.dir / "SKILL.md")
+
+    @property
+    def recording(self) -> Path:
+        return self.dir / "recordings" / "cases.json"
+
     @classmethod
     def load(cls, path: str | Path) -> "Spec":
-        text = Path(path).read_text()
-        try:
-            _, fm, body = text.split("---", 2)
-        except ValueError:
-            raise ValueError(f"{path}: missing YAML frontmatter") from None
-        meta = yaml.safe_load(fm) or {}
-        for key in ("name", "output"):
-            if key not in meta:
-                raise ValueError(f"{path}: frontmatter needs `{key}`")
-        unknown = {v for v in meta["output"].values() if v not in TYPES}
-        if unknown:
-            raise ValueError(f"{path}: unknown output types {unknown}; use {sorted(TYPES)}")
+        path = Path(path)
+        d = path.parent if path.name == "SKILL.md" else path
+        skill = d / "SKILL.md"
+        if not skill.exists():
+            raise ValueError(f"{d}: no SKILL.md")
+        meta, body = frontmatter(skill.read_text(), str(skill))
+        proc = d / "process.yaml"
+        if not proc.exists():
+            raise ValueError(f"{d}: no process.yaml — this is a plain skill, not a runnable process")
+        p = yaml.safe_load(proc.read_text()) or {}
 
-        tools = meta.get("tools") or []
-        tool_docs = {k: str(v) for k, v in tools.items()} if isinstance(tools, dict) else {}
-        steps_text, sections = split_sections(body)
-        header = sha(meta["name"], json.dumps(meta.get("tools", [])), json.dumps(meta["output"]))
-        raw = parse_steps(steps_text)
-        steps = [Step(i + 1, t, "[judgment]" in t, sha(header, *raw[: i + 1])) for i, t in enumerate(raw)]
+        name = meta.get("name", "")
+        if not SKILL_NAME.match(name) or len(name) > 64:
+            raise ValueError(f"{skill}: `name` must be lowercase letters, digits and hyphens, at most 64 chars")
+        if name != d.name:
+            raise ValueError(f"{skill}: `name` ({name}) must match the folder name ({d.name})")
+        if not meta.get("description") or len(meta["description"]) > 1024:
+            raise ValueError(f"{skill}: `description` is required, at most 1024 chars")
+        if "output" not in p:
+            raise ValueError(f"{proc}: needs `output`")
+        if bad := {v for v in p["output"].values() if v not in TYPES}:
+            raise ValueError(f"{proc}: unknown output types {bad}; use {sorted(TYPES)}")
+
+        tools = str(meta.get("allowed-tools", "")).split()
+        docs = {k: str(v) for k, v in (p.get("tools") or {}).items()}
+        files = p.get("files") or {}
+        header = sha(name, json.dumps(tools), json.dumps(docs, sort_keys=True), json.dumps(p["output"]))
+        raw = parse_steps(steps_text(body))
+        cases_md = d / "cases.md"
 
         return cls(
-            name=meta["name"],
-            path=str(path),
-            status=meta.get("status", "active"),
-            trigger=meta.get("trigger", {}),
-            tools=list(tools),
-            tool_docs=tool_docs,
-            writes=meta.get("writes", []),
-            output=meta["output"],
-            output_model=create_model(f"{meta['name']}_out",
-                                      **{k: (TYPES[v], ...) for k, v in meta["output"].items()}),
-            ensures=meta.get("ensures", []),
-            budget={"tokens": 50_000, "wall": 120, "turns": 8, **meta.get("budget", {})},
-            state_path=meta.get("state"),
-            jit_after=meta.get("jit_after", 3),
-            steps=steps,
-            cases=parse_cases(sections.get("cases", "")),
+            name=name, description=meta["description"], dir=d,
+            status=p.get("status", "active"),
+            trigger=p.get("trigger", {}),
+            tools=tools, tool_docs=docs, writes=p.get("writes", []),
+            output=p["output"],
+            output_model=create_model(f"{name}_out", **{k: (TYPES[v], ...) for k, v in p["output"].items()}),
+            ensures=p.get("ensures", []),
+            hosts=p.get("hosts", []),
+            files_read=files.get("read", []), files_write=files.get("write", []),
+            secrets=p.get("secrets", []),
+            budget={"tokens": 50_000, "wall": 120, "turns": 8, **p.get("budget", {})},
+            state_path=p.get("state"),
+            jit_after=p.get("jit_after", 3),
+            steps=[Step(i + 1, t, "[judgment]" in t, sha(header, *raw[: i + 1])) for i, t in enumerate(raw)],
+            cases=parse_cases(cases_md.read_text()) if cases_md.exists() else [],
         )
 
     def matches(self, event: str, payload: dict) -> bool:
@@ -151,11 +171,13 @@ class Spec:
         return not flt or bool(payload.get(flt))
 
 
-def split_sections(body: str) -> tuple[str, dict[str, str]]:
-    """Steps are everything before the first `## ` heading; then named sections."""
+def steps_text(body: str) -> str:
+    """The `## Steps` section if there is one, else everything before the first `##`."""
     parts = re.split(r"^## +(.+?)\s*$", body, flags=re.M)
-    sections = {parts[i].strip().lower(): parts[i + 1] for i in range(1, len(parts) - 1, 2)}
-    return parts[0], sections
+    for i in range(1, len(parts) - 1, 2):
+        if parts[i].strip().lower() == "steps":
+            return parts[i + 1]
+    return parts[0]
 
 
 def parse_steps(text: str) -> list[str]:
@@ -163,7 +185,7 @@ def parse_steps(text: str) -> list[str]:
     for line in text.strip().splitlines():
         if re.match(r"^\d+\.\s", line):
             raw.append(re.sub(r"^\d+\.\s+", "", line))
-        elif raw and line.strip():
+        elif raw and line.strip() and not line.startswith("#"):
             raw[-1] += " " + line.strip()
     return raw
 
@@ -218,12 +240,10 @@ def _eval(node: ast.AST, env: dict) -> Any:
 
 
 def check_contracts(exprs: list[str], env: dict) -> list[str]:
-    """Return the contracts that do not hold."""
     return [e for e in exprs if not _eval(ast.parse(e, mode="eval"), env)]
 
 
 def contract_names(expr: str) -> set[str]:
-    """Names a contract uses; raises ValueError if the syntax isn't allowed."""
     tree = ast.parse(expr, mode="eval")
     allowed = (ast.Expression, ast.Constant, ast.List, ast.Tuple, ast.Name, ast.Load, ast.BoolOp,
                ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.USub, ast.BinOp, ast.Compare, *_OPS)
@@ -237,15 +257,24 @@ def contract_names(expr: str) -> set[str]:
 
 def check(spec: Spec) -> list[str]:
     """Problems a reader could find without running anything."""
+    from .primitives import PolicyError, check_http, check_path   # avoid an import cycle
+
     problems = []
     if not spec.steps:
-        problems.append("no numbered steps")
+        problems.append("no numbered steps in SKILL.md")
     for w in spec.writes:
         if w not in spec.tools:
-            problems.append(f"`{w}` is in `writes` but not in `tools`")
+            problems.append(f"`{w}` is in `writes` but not in `allowed-tools`")
     for st in spec.steps:
         for t in sorted(named_tools(st.text) - set(spec.tools)):
-            problems.append(f"step {st.index} uses `{t}`, which is not in `tools`")
+            problems.append(f"step {st.index} uses `{t}`, which is not in `allowed-tools`")
+        for s in sorted(set(SECRET_REF.findall(st.text)) - set(spec.secrets)):
+            problems.append(f"step {st.index} uses ${{{s}}}, which is not in `secrets`")
+        for ref in sorted(set(re.findall(r"`(references/[^`\s]+)`", st.text))):
+            if not (spec.dir / ref).exists():
+                problems.append(f"step {st.index} reads `{ref}`, which is not in the skill folder")
+    if spec.hosts and "http.request" not in spec.tools:
+        problems.append("`hosts` is set but `http.request` is not in `allowed-tools`")
 
     known = set(spec.output) | {k for c in spec.cases for k in c.input}
     for e in spec.ensures:
@@ -258,20 +287,36 @@ def check(spec: Spec) -> list[str]:
             problems.append(f"contract `{e}` uses {sorted(missing)}, which no output field or case input provides")
 
     if not spec.cases:
-        problems.append("no cases under `## Cases` — nothing proves this process works")
-    reads = set(spec.tools) - set(spec.writes)
+        problems.append("no cases in cases.md — nothing proves this process works")
+    host_reads = set(spec.tools) - PRIMITIVES - set(spec.writes)
     for c in spec.cases:
+        where = f"case '{c.title}'"
         for t in c.tools:
-            if t not in reads:
-                problems.append(f"case '{c.title}': fixture for `{t}`, which is not a read tool in `tools`")
+            if t not in host_reads:
+                problems.append(f"{where}: fixture for `{t}`, which is not a read tool in `allowed-tools`")
+        for path in c.files:
+            if not path.startswith("/"):
+                problems.append(f"{where}: file fixture `{path}` must be a repo path starting with `/`; "
+                                f"skill-relative files are read from the skill folder itself")
+                continue
+            try:
+                check_path(spec, path, write=False)
+            except PolicyError as err:
+                problems.append(f"{where}: {err}")
+        for key in c.http:
+            method, _, url = key.partition(" ")
+            try:
+                check_http(spec, {"method": method, "url": url})
+            except PolicyError as err:
+                problems.append(f"{where}: fixture `{key}`: {err}")
         for k in c.expect.output:
             if k not in spec.output:
-                problems.append(f"case '{c.title}': expects `{k}`, which is not an output field")
+                problems.append(f"{where}: expects `{k}`, which is not an output field")
         for w in c.expect.writes or []:
             for t in w:
-                if t not in spec.writes:
-                    problems.append(f"case '{c.title}': expects a write to `{t}`, which is not in `writes`")
+                if t not in spec.tools:
+                    problems.append(f"{where}: expects a write to `{t}`, which is not in `allowed-tools`")
         for v in c.expect.violations or []:
             if v not in spec.ensures:
-                problems.append(f"case '{c.title}': expects violation `{v}`, which is not in `ensures`")
+                problems.append(f"{where}: expects violation `{v}`, which is not in `ensures`")
     return problems

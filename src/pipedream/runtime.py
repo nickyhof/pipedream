@@ -50,7 +50,11 @@ class Tool:
     fn: Callable[..., Any]
     schema: dict = field(default_factory=lambda: {"type": "object"})
     description: str = ""
-    effect: bool = False          # also forced on for names in the spec's `writes`
+    effect: bool | Callable[[dict], bool] = False   # True, or decided per call (http: POST yes, GET no)
+    check: Callable[[dict], Any] | None = None      # policy check, run before the call is made or held
+
+    def is_write(self, args: dict, writes: set[str] = frozenset()) -> bool:
+        return self.name in writes or (self.effect(args) if callable(self.effect) else bool(self.effect))
 
 
 class PermissionDenied(Exception): ...
@@ -70,9 +74,11 @@ class ToolGate:
 
     def call(self, name: str, args: dict) -> Any:
         if name not in self.allowed:
-            raise PermissionDenied(f"`{name}` is not in this process's `tools`")
+            raise PermissionDenied(f"`{name}` is not in this process's `allowed-tools`")
         tool = self.registry[name]
-        if tool.effect or name in self.writes:
+        if tool.check:
+            tool.check(args)                              # PolicyError goes back to the caller
+        if tool.is_write(args, self.writes):
             self.journal.append((name, norm(args)))
             return {"status": "staged"}
         result = norm(tool.fn(**args))
@@ -85,10 +91,22 @@ class ToolGate:
     def rollback(self, mark: int) -> None:
         del self.journal[mark:]
 
-    def flush(self) -> None:
-        for name, args in self.journal:
-            self.registry[name].fn(**args)
+    def flush(self) -> list[str]:
+        """Run the held writes, in order. Returns errors; a write that fails stops the rest."""
+        errors = []
+        for i, (name, args) in enumerate(self.journal):
+            try:
+                result = self.registry[name].fn(**args)
+            except Exception as e:
+                errors.append(f"{name} failed: {type(e).__name__}: {e}")
+                errors += [f"{n} not run" for n, _ in self.journal[i + 1:]]
+                break
+            if isinstance(result, dict) and isinstance(result.get("status"), int) and result["status"] >= 400:
+                errors.append(f"{name} returned HTTP {result['status']}")
+                errors += [f"{n} not run" for n, _ in self.journal[i + 1:]]
+                break
         self.journal.clear()
+        return errors
 
     def visible(self) -> list[Tool]:
         return [t for n, t in self.registry.items() if n in self.allowed]
@@ -105,7 +123,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
             CREATE TABLE IF NOT EXISTS steps (
                 hash TEXT PRIMARY KEY, code TEXT, wins INT DEFAULT 0, shapes TEXT DEFAULT '[]');
-            CREATE TABLE IF NOT EXISTS traces (hash TEXT, entry TEXT, result TEXT, reads TEXT);
+            CREATE TABLE IF NOT EXISTS traces (hash TEXT, entry TEXT, result TEXT, reads TEXT, writes TEXT);
         """)
 
     def snapshot(self) -> dict:
@@ -126,21 +144,23 @@ class Store:
         return {"code": r[0], "wins": r[1], "shapes": json.loads(r[2])} if r else \
                {"code": None, "wins": 0, "shapes": []}
 
-    def record_win(self, h: str, entry: dict, result: dict, reads: list | None = None) -> int:
+    def record_win(self, h: str, entry: dict, result: dict, reads: list | None = None,
+                   writes: list | None = None) -> int:
         shapes = json.dumps(sorted(set(self.row(h)["shapes"]) | {shape(result)}))
         with self.db:
             self.db.execute("INSERT INTO steps (hash, wins, shapes) VALUES (?, 1, ?) "
                             "ON CONFLICT(hash) DO UPDATE SET wins = wins + 1, shapes = ?", (h, shapes, shapes))
-            self.db.execute("INSERT INTO traces VALUES (?, ?, ?, ?)",
-                            (h, json.dumps(entry), json.dumps(result), json.dumps(reads or [])))
+            self.db.execute("INSERT INTO traces VALUES (?, ?, ?, ?, ?)",
+                            (h, json.dumps(entry), json.dumps(result), json.dumps(reads or []),
+                             json.dumps(writes or [])))
             self.db.execute("DELETE FROM traces WHERE hash=? AND rowid NOT IN "
                             "(SELECT rowid FROM traces WHERE hash=? ORDER BY rowid DESC LIMIT 10)", (h, h))
         return self.row(h)["wins"]
 
-    def traces(self, h: str) -> list[tuple[dict, dict, list]]:
-        """(entry context, result, tool reads) for the step's recent successful runs."""
-        return [(json.loads(e), json.loads(r), json.loads(rd))
-                for e, r, rd in self.db.execute("SELECT entry, result, reads FROM traces WHERE hash=?", (h,))]
+    def traces(self, h: str) -> list[tuple[dict, dict, list, list]]:
+        """(entry context, result, tool reads, held writes) for the step's recent successful runs."""
+        return [(json.loads(e), json.loads(r), json.loads(rd), json.loads(w)) for e, r, rd, w in
+                self.db.execute("SELECT entry, result, reads, writes FROM traces WHERE hash=?", (h,))]
 
     def set_code(self, h: str, code: str | None) -> None:
         with self.db:
@@ -191,7 +211,8 @@ def interpret_step(spec: Spec, step: Step, ctx: dict, llm: LLM, gate: ToolGate, 
     tools.append({"name": "done", "description": "Finish this step", "input_schema": DONE_SCHEMA})
     messages: list[dict] = [{"role": "user", "content":
         f"# Process: {spec.name}\n{outline}\n\nCURRENT STEP {step.index}\n"
-        f"Output fields the process must end with: {list(spec.output)}\n\n"
+        f"Output fields the process must end with: {list(spec.output)}\n"
+        f"Secrets are placeholders like ${{NAME}}; you never see their values.\n\n"
         f"# Context\n{json.dumps(ctx, sort_keys=True)}"}]
 
     for _ in range(spec.budget["turns"]):
@@ -260,14 +281,19 @@ def load_compiled(code: str) -> Callable:
 class ShapeMismatch(Exception): ...
 
 
-def recorded_tools(spec: Spec, reads: list) -> Callable[[str, dict], Any]:
+def recorded_tools(spec: Spec, tools: dict[str, Tool], reads: list,
+                   staged: list) -> Callable[[str, dict], Any]:
     """A tool function for checking compiled code against a recorded run: reads
     return what the interpreter saw then (live data may have changed since);
-    a read the interpreter never made is an error; writes are staged and dropped."""
+    a read the interpreter never made is an error; writes are collected into
+    `staged` so they can be compared with the writes the interpreter made."""
     def call(name: str, args: dict) -> Any:
         if name not in spec.tools:
-            raise PermissionDenied(f"`{name}` is not in this process's `tools`")
-        if name in spec.writes:
+            raise PermissionDenied(f"`{name}` is not in this process's `allowed-tools`")
+        if tools[name].check:
+            tools[name].check(args)
+        if tools[name].is_write(args, set(spec.writes)):
+            staged.append([name, norm(args)])
             return {"status": "staged"}
         for n, a, result in reads:
             if n == name and a == norm(args):
@@ -318,6 +344,7 @@ class RunResult:
     evicted: list[int] = field(default_factory=list)
     note: str = ""
     tokens: int = 0               # LLM tokens, reference runs included
+    write_errors: list[str] = field(default_factory=list)   # held writes that failed when flushed
 
     @property
     def ok(self) -> bool:
@@ -333,6 +360,8 @@ class RunResult:
             bits.append(f"error={self.error}")
         if self.evicted:
             bits.append(f"evicted steps {self.evicted}")
+        if self.write_errors:
+            bits.append(f"write errors={self.write_errors}")
         if self.note:
             bits.append(self.note)
         return "  ".join(bits)
@@ -341,20 +370,32 @@ class RunResult:
 # ───────────────────────────── runtime ──────────────────────────
 
 class Runtime:
-    def __init__(self, llm: LLM, tools: list[Tool], auto_compile: bool = True):
+    """Runs registered processes. Each gets the built-in primitives, bound to its
+    own `hosts`, `files` and `secrets`, plus any extra tools passed in here."""
+
+    def __init__(self, llm: LLM, tools: list[Tool] = (), root: str | Path = ".",
+                 env: dict[str, str] | None = None, transport=None, auto_compile: bool = True):
         self.llm = llm
-        self.tools = {t.name: t for t in tools}
+        self.extra = {t.name: t for t in tools}
+        self.root, self.env, self.transport = Path(root), env, transport
         self.auto_compile = auto_compile      # False: collect traces, compile via compile_steps()
         self.specs: list[Spec] = []
         self.stores: dict[str, Store] = {}
+        self.toolsets: dict[str, dict[str, Tool]] = {}
 
-    def register(self, spec: Spec | str | Path, allow_draft: bool = False, store: Store | None = None) -> Spec:
+    def register(self, spec: Spec | str | Path, allow_draft: bool = False, store: Store | None = None,
+                 primitives: list[Tool] | None = None) -> Spec:
+        from .primitives import make_primitives, urllib_transport
         spec = spec if isinstance(spec, Spec) else Spec.load(spec)
         if spec.status == "draft" and not allow_draft:
             raise DraftSpec(f"{spec.name} is a draft — review it, then set `status: active`")
-        if missing := set(spec.tools) - self.tools.keys():
+        if primitives is None:
+            primitives = make_primitives(spec, self.root, self.env, self.transport or urllib_transport)
+        toolset = {**{t.name: t for t in primitives}, **self.extra}
+        if missing := set(spec.tools) - toolset.keys():
             raise ValueError(f"{spec.name}: no implementation for tools {sorted(missing)}")
         self.specs.append(spec)
+        self.toolsets[spec.name] = toolset
         self.stores[spec.name] = store or Store(spec.state_path)
         return spec
 
@@ -368,8 +409,9 @@ class Runtime:
         evicted = [t.index for t in att.trace if t.mode == "I*"]
 
         if att.ok:
-            self._commit(spec, store, att)
-            return self._result(spec, att, evicted)
+            r = self._result(spec, att, evicted)
+            r.write_errors = self._commit(spec, store, att)
+            return r
         if not any(t.mode == "C" for t in att.trace):
             return self._result(spec, att, evicted)
 
@@ -385,16 +427,17 @@ class Runtime:
             if blamed and blamed.mode == "C":
                 store.evict(blamed.hash)
                 evicted.append(blamed.index)
-            self._commit(spec, store, ref)
+            errors = self._commit(spec, store, ref)
             r = self._result(spec, ref, evicted, tokens=tokens,
                              note=f"compiled run failed {att.violations or att.error}; "
                                   f"committed the reference run")
+            r.write_errors = errors
         r.steps = f"{att.modes} → {r.steps}"
         return r
 
     def _execute(self, spec: Spec, store: Store, inp: dict, use_compiled: bool = True,
                  replay: dict[int, StepTrace] | None = None) -> Attempt:
-        gate = ToolGate(self.tools, set(spec.tools), set(spec.writes))
+        gate = ToolGate(self.toolsets[spec.name], set(spec.tools), set(spec.writes))
         att = Attempt([], gate, Budget(spec.budget["tokens"], spec.budget["wall"]))
         ctx: dict = {**norm(inp), "state": store.snapshot()}   # typed `inp` kept for contracts
 
@@ -438,15 +481,16 @@ class Runtime:
             att.output = out.model_dump()
         return att
 
-    def _commit(self, spec: Spec, store: Store, att: Attempt) -> None:
+    def _commit(self, spec: Spec, store: Store, att: Attempt) -> list[str]:
         store.commit_state(att.state_updates)
-        att.gate.flush()
+        errors = att.gate.flush()
         for t in att.trace:
             step = spec.steps[t.index - 1]
             if t.mode in ("I", "I*", "R") and not step.judgment:
-                wins = store.record_win(t.hash, t.entry, t.result, t.reads)
+                wins = store.record_win(t.hash, t.entry, t.result, t.reads, norm(t.effects))
                 if self.auto_compile and wins >= spec.jit_after and not store.row(t.hash)["code"]:
                     self.compile_step(spec, step)
+        return errors
 
     def compile_step(self, spec: Spec, step: Step) -> bool:
         """Ask the LLM for code; install it only if it reproduces every recorded trace."""
@@ -455,7 +499,8 @@ class Runtime:
         if step.judgment or not traces:
             return False
         dump = lambda x: json.dumps(x, sort_keys=True)       # prompts must be byte-stable for recordings
-        examples = "\n".join(f"entry: {dump(e)}\ntool reads: {dump(rd)}\nresult: {dump(r)}" for e, r, rd in traces)
+        examples = "\n".join(f"entry: {dump(e)}\ntool reads: {dump(rd)}\nwrites: {dump(w)}\nresult: {dump(r)}"
+                             for e, r, rd, w in traces)
         code = self.llm.complete(COMPILE_SYSTEM,
             f"# Process: {spec.name}\nTools: {spec.tools}\n\nSTEP {step.index}: {step.text}\n\n"
             f"# Traces\n{examples}")
@@ -463,8 +508,10 @@ class Runtime:
         try:
             validate_compiled(code)
             fn = load_compiled(code)
-            for entry, expected, reads in traces:
-                if norm(fn(dict(entry), recorded_tools(spec, reads))) != expected:
+            for entry, expected, reads, writes in traces:
+                staged: list = []
+                result = norm(fn(dict(entry), recorded_tools(spec, self.toolsets[spec.name], reads, staged)))
+                if result != expected or norm(staged) != writes:   # same result AND the same writes
                     return False
         except Exception:
             return False

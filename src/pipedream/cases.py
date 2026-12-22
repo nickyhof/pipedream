@@ -4,8 +4,10 @@
   2. Compiled:    after every stable step is compiled from pass 1's traces, the
                   compiled run still produces what the case expects.
 
-Tools are never real here. Read tools return the case's fixtures; write tools
-are captured, and only writes that were actually committed are compared.
+Nothing real is touched. Repo files (`/…`) and GET requests come from the
+case's fixtures; the skill's own files (references/…) are read for real, since
+they're part of the skill. Writes are captured, and only committed writes count.
+The same policy checks as production apply: hosts, paths, secrets.
 """
 from __future__ import annotations
 
@@ -13,7 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .llm import LLM
-from .process import Case, Spec
+from .primitives import check_http, check_path, docs, http_is_write
+from .process import PRIMITIVES, Case, Spec
 from .runtime import RunResult, Runtime, Tool, norm
 
 
@@ -28,6 +31,15 @@ def canon(x: Any) -> Any:
     return str(x)
 
 
+def matches(want: Any, got: Any) -> bool:
+    """Listed fields must match; extra fields in `got` are fine. Lists match item by item."""
+    if isinstance(want, dict):
+        return isinstance(got, dict) and all(k in got and matches(v, got[k]) for k, v in want.items())
+    if isinstance(want, list):
+        return isinstance(got, list) and len(want) == len(got) and all(map(matches, want, got))
+    return canon(want) == canon(got)
+
+
 def expectations(case: Case, r: RunResult, writes: list[dict]) -> list[str]:
     e, fails = case.expect, []
     if e.violations is not None:
@@ -40,7 +52,7 @@ def expectations(case: Case, r: RunResult, writes: list[dict]) -> list[str]:
             got = norm(r.output.get(k))
             if canon(got) != canon(want):
                 fails.append(f"`{k}`: expected {want!r}, got {got!r}")
-    if e.writes is not None and canon(writes) != canon(e.writes):
+    if e.writes is not None and not matches(e.writes, writes):
         fails.append(f"writes: expected {e.writes}, got {writes}")
     return fails
 
@@ -98,23 +110,46 @@ def fmt(xs: list[int]) -> str:
 def run_cases(spec: Spec, llm: LLM) -> Report:
     current: dict[str, Case | None] = {"case": None}
     writes: list[dict] = []
+    case = lambda: current["case"]
+    capture = lambda name: (lambda **args: writes.append({name: norm(args)}))
 
-    def read_tool(name: str):
+    def files_read(path: str) -> dict:
+        if path.startswith("/"):
+            if path not in case().files:
+                raise LookupError(f"this case has no file fixture for `{path}`")
+            return {"path": path, "text": case().files[path]}
+        return {"path": path, "text": check_path(spec, path, write=False).read_text()}
+
+    def http_request(**args) -> Any:
+        if http_is_write(args):
+            return capture("http.request")(**args)
+        key = f"{str(args.get('method', 'GET')).upper()} {args.get('url')}"
+        if key not in case().http:
+            raise LookupError(f"this case has no http fixture for `{key}`")
+        return case().http[key]
+
+    def host_read(name: str):
         def fn(**_args):
-            fixtures = current["case"].tools
-            if name not in fixtures:
+            if name not in case().tools:
                 raise LookupError(f"this case has no fixture for `{name}`")
-            return fixtures[name]
+            return case().tools[name]
         return fn
 
-    def write_tool(name: str):
-        return lambda **args: writes.append({name: norm(args)})
-
-    tools = [Tool(t, write_tool(t) if t in spec.writes else read_tool(t),
+    d = docs(spec)
+    primitives = [
+        Tool("files.read", files_read, d["files.read"][1], d["files.read"][0],
+             check=lambda a: check_path(spec, a.get("path", ""), write=False) if not
+             str(a.get("path", "")).startswith("/") else _check_repo_read(spec, a)),
+        Tool("files.write", capture("files.write"), d["files.write"][1], d["files.write"][0], effect=True,
+             check=lambda a: check_path(spec, a.get("path", ""), write=True)),
+        Tool("http.request", http_request, d["http.request"][1], d["http.request"][0], effect=http_is_write,
+             check=lambda a: check_http(spec, a)),
+    ]
+    extra = [Tool(t, capture(t) if t in spec.writes else host_read(t),
                   description=spec.tool_docs.get(t, ""), effect=t in spec.writes)
-             for t in spec.tools]
-    runtime = Runtime(llm, tools, auto_compile=False)
-    runtime.register(spec, allow_draft=True)
+             for t in spec.tools if t not in PRIMITIVES]
+    runtime = Runtime(llm, extra, auto_compile=False)
+    runtime.register(spec, allow_draft=True, primitives=primitives)
     store = runtime.stores[spec.name]
 
     def run_pass() -> list[tuple[RunResult, list[dict]]]:
@@ -139,3 +174,11 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
             fails += [f"compiled: {m}" for m in expectations(case, r2, w2)]
         results.append(CaseResult(case.title, r1, r2, fails))
     return Report(spec, results, compiled)
+
+
+def _check_repo_read(spec: Spec, args: dict) -> None:
+    """Repo reads in cases come from fixtures; apply the same rule as production."""
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as root:            # resolve against an empty stand-in repo
+        check_path(spec, str(args.get("path", "")), write=False, root=Path(root))

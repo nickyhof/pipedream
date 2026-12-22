@@ -13,15 +13,16 @@ from .process import Spec, check
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
+DEFAULT_SKILLS = ".claude/skills"
+
+
 def process_files(paths: list[str]) -> list[Path]:
+    """Skill folders with a process.yaml. A path may be a skill folder or a folder of skills."""
     out: list[Path] = []
-    for p in map(Path, paths):
-        out += sorted(p.glob("*.md")) if p.is_dir() else [p]
+    for p in map(Path, paths or [DEFAULT_SKILLS]):
+        p = p.parent if p.name in ("SKILL.md", "process.yaml") else p
+        out += [p] if (p / "SKILL.md").exists() else sorted(x.parent for x in p.glob("*/process.yaml"))
     return out
-
-
-def recording_path(path: Path, spec: Spec) -> Path:
-    return path.parent / "recordings" / f"{spec.name}.json"
 
 
 def cmd_check(args) -> int:
@@ -48,7 +49,7 @@ def cmd_test(args) -> int:
                 print(f"    {p}")
             failed += 1
             continue
-        rec = recording_path(path, spec)
+        rec = spec.recording
         if args.live:
             llm = Recording(rec, AnthropicLLM(args.model))
         elif rec.exists():
@@ -71,6 +72,9 @@ def cmd_test(args) -> int:
             else:
                 print("  not recorded: cases failed")
         failed += not report.ok
+    if not process_files(args.paths):
+        print(f"no skills with a process.yaml under {args.paths or [DEFAULT_SKILLS]}")
+        return 1
     if args.strict and skipped:
         print(f"{skipped} process(es) have no recording (--strict)")
         return 1
@@ -81,7 +85,7 @@ def cmd_promote(args) -> int:
     from .promote import promote
     tool_map = json.loads(Path(args.tool_map).read_text()) if args.tool_map else {}
     p = promote(args.session, args.out, AnthropicLLM(args.model), tool_map)
-    print(f"{p.path}  ({p.kept} calls kept, {p.dropped} pruned) — draft, {len(p.review)} review item(s):")
+    print(f"{p.dir}  ({p.kept} calls kept, {p.dropped} pruned) — draft; see REVIEW.md ({len(p.review)} items):")
     for item in p.review:
         print(f"  - {item}")
     return 0
@@ -93,11 +97,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("check", help="statically check process files")
-    c.add_argument("paths", nargs="+")
+    c.add_argument("paths", nargs="*", help=f"skill folders (default: {DEFAULT_SKILLS})")
     c.set_defaults(fn=cmd_check)
 
     t = sub.add_parser("test", help="run each process's cases, interpreted then compiled")
-    t.add_argument("paths", nargs="+")
+    t.add_argument("paths", nargs="*", help=f"skill folders (default: {DEFAULT_SKILLS})")
     t.add_argument("--live", action="store_true", help="call the model and (re)record responses")
     t.add_argument("--strict", action="store_true", help="fail if a process has no recording")
     t.add_argument("--model", default=DEFAULT_MODEL)
@@ -105,8 +109,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("promote", help="turn a Claude Code session into a draft process")
     p.add_argument("session")
-    p.add_argument("-o", "--out", default="processes")
-    p.add_argument("--tool-map", help='JSON file, e.g. {"Bash": "shell.run"}')
+    p.add_argument("-o", "--out", default=DEFAULT_SKILLS)
+    p.add_argument("--tool-map", help='JSON file mapping session tools to runtime tools')
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.set_defaults(fn=cmd_promote)
 

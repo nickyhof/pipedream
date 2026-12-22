@@ -3,12 +3,12 @@
 ## The idea
 
 Agent skills are markdown a model reads when it needs them. PipeDream applies
-that to processes that run on their own: the markdown file is the program, the
+that to processes that run on their own: a skill folder is the program, the
 model is the interpreter, and anything that proves mechanical gets compiled.
 
 Most real processes mix two kinds of steps:
 
-- **Mechanical** steps (parse a PDF, append a row) behave the same every run.
+- **Mechanical** steps (parse a file, append a row) behave the same every run.
   Paying a model to run them forever costs money and adds variance.
 - **Judgment** steps (is "ACME Inc." our vendor "Acme Corp"?) need discretion
   every time. Compiling them would freeze one guess into code.
@@ -17,142 +17,170 @@ Starting everything on the model and compiling only what proves stable gives
 the flexibility of prose and the cost profile of code, without deciding up
 front which steps are which.
 
-The other half is proof. A process file carries its own cases, so the same
-file that says *what to do* also says *what right looks like*, and the harness
-checks both the model and the compiled code against it.
+The other half is proof. A skill carries its own cases, so the same folder that
+says *what to do* says *what right looks like*, and the harness checks both the
+model and the compiled code against it.
+
+## Skills as the format
+
+A process is an Agent Skills folder. `SKILL.md` stays a valid skill (name,
+description, `allowed-tools`, instructions), so interactive agents load the
+same folder that production runs. Everything PipeDream adds lives beside it:
+
+- `process.yaml` — output schema, contracts, permissions. The spec's `metadata`
+  field is string-to-string only, so structured config can't go in `SKILL.md`
+  without breaking validity.
+- `cases.md` — kept out of `SKILL.md` so interactive agents don't load test
+  fixtures into context.
+- `references/` — context the steps read with `files.read`, in git with the skill.
+- `recordings/` — model responses, for offline replay.
+
+A skill without `process.yaml` is just a skill. `allowed-tools` doubles as the
+runtime allowlist.
+
+## Primitives instead of integrations
+
+Skills reach the world through three built-in tools — `files.read`,
+`files.write`, `http.request` — rather than a server per integration. An
+integration is then steps plus references (the API's docs in `references/`),
+reviewed and tested like any other skill, and compiled once it's stable.
+
+The rules live in the primitives, not the prompt:
+
+- **Hosts.** `http.request` reaches only `hosts`, over HTTPS.
+- **Paths.** Relative paths read the skill's own folder; `/` paths read the
+  repo under `files.read` and write under `files.write`. Paths are resolved
+  before they're compared, so `..` can't climb out of an allowed folder, and
+  nothing may write inside `.claude/`.
+- **Secrets.** Steps use `${NAME}`, declared in `secrets`. The substitution
+  happens in the primitive at send time, and returned text is scrubbed, so the
+  model, prompts, stored traces and recordings only ever contain placeholders.
+  A missing secret is an error when the call is made, not later.
+- **Reads vs writes per call.** `GET`/`HEAD` are reads; other methods and
+  `files.write` are writes, held until commit.
+
+Policy errors go back to the model as tool errors, so it can correct itself; a
+compiled step that hits one is evicted.
 
 ## A run
 
 ```
 for each step:
     compiled?  run the code
-               crash, or output shape never seen before → evict, model takes over (I*)
+               crash, policy error or unseen output shape → evict, model takes over (I*)
     else       model interprets the step with the allowed tools (I, or J for judgment)
     context.update(step result); stop if the step halts
 validate the output schema, check every contract
-pass → commit state, run the held writes, count wins, compile stable steps
+pass → commit state, send the held writes, count wins, compile stable steps
 fail → if compiled steps ran: blame (below)
 ```
 
 **Context.** Each step sees the trigger input, persistent `state`, and what
-earlier steps set. It returns `{set, state, halt}`. The context is passed
-through JSON after every step, so compiled code and the model see the same
-values and results can be compared exactly.
+earlier steps set. It returns `{set, state, halt}`. The context passes through
+JSON after every step, so compiled code and the model see identical values.
 
-**Writes are held.** Tools listed in `writes` are journaled during the run and
-run only after the output passes the schema and every contract. A compiled
-step that crashes has its journal entries rolled back. A failed run, for any
-reason, changes nothing outside the runtime.
-
-**Tools are allowlisted.** The model is only offered the process's tools, and
-compiled code calling anything else is refused.
+**Held writes.** Writes are journaled during the run and sent only after the
+output passes the schema and every contract. A compiled step that crashes has
+its journal entries rolled back. A failed run changes nothing outside the
+runtime. Sending is not transactional: if a held write fails when finally sent,
+later ones aren't sent and the failure is reported in `write_errors`.
 
 ## The JIT
 
-**Cache keys.** A step's key hashes the process header (name, tools, output)
-and the text of every step up to and including it. Editing step *k*
-recompiles steps *k..n*, because later steps can depend on what earlier ones
-set. Text under `##` headings isn't a step and doesn't affect keys.
+**Cache keys.** A step's key hashes the skill's name, allowed tools, tool
+descriptions and output, plus the text of every step up to and including it.
+Editing step *k* recompiles steps *k..n*. Text outside `## Steps` doesn't
+affect keys.
 
 **Earning compilation.** Every successful interpreted run of a step records
-the entry context, the result, and the tool reads the step made. In
-production, after `jit_after` such runs, and in `pipedream test`, after pass 1:
+the entry context, the result, the tool reads it made, and the writes it
+queued. After `jit_after` such runs (in production) or after pass 1 (in
+`pipedream test`):
 
 1. The model gets the step text and the recorded runs and writes
    `def step(ctx, tool) -> {set, state, halt}`.
 2. The code is checked statically: no imports, no `eval`/`exec`/`open`/
    `getattr` and similar, no `_`-prefixed attributes, exactly one `step(ctx, tool)`.
-3. The code must reproduce every recorded run. Reads return what the
-   interpreter saw *then*, not what the tool returns now (data changes), and
-   a read the interpreter never made rejects the code.
+3. The code must reproduce every recorded run: given the reads the interpreter
+   saw *then*, it must return the same result **and queue the same writes**.
+   A read the interpreter never made rejects it. (Comparing writes is what
+   stops code that returns the right answer but sends a different request.)
 
-At run time, compiled output must also have a shape (keys and value types)
-seen while interpreting. A new shape means the code has gone somewhere the
-model never did, so it's treated as a crash.
+At run time, compiled output must also have a shape seen while interpreting.
 
 ## Blame
 
-When a run that used compiled steps fails its contracts, either the code or
-the input is wrong. The runtime does a **reference run**: the compiled steps
-are re-run on the model, and every other step is **replayed**, reusing its
-recorded result and held writes, as long as its entry context is unchanged.
+When a run that used compiled steps fails its contracts, the runtime does a
+**reference run**: compiled steps are re-run on the model, and every other step
+is **replayed** with its recorded result and held writes, as long as its entry
+context is unchanged.
 
 - Reference passes → the code was wrong. Evict the first compiled step whose
   result differs, and commit the reference run.
 - Reference fails too → the input is wrong. Keep the code.
 
-Replay matters. Judgment steps answer in different words each time; if they
-were re-asked, one could differ first and hide the broken compiled step. With
-replay, non-compiled steps are identical until a compiled step diverges, so the
-blame is exact, and the reference run only pays for the compiled steps.
+Without replay, judgment steps (which word things differently each time) could
+differ first and hide the broken compiled step. With it, blame is exact and the
+reference run only pays for the compiled steps.
 
 ## Proof: cases and recordings
 
-`pipedream test` runs every case in two passes:
+`pipedream test` runs every case twice: fully interpreted, then with steps
+compiled from the first pass. Both must meet the case's expectations. Repo
+files and GETs come from the case's fixtures, the skill's own files are read
+for real (they're part of the skill), and writes are captured; only committed
+writes are compared, so `writes: []` on a rejected case proves the held-writes
+rule end to end. The same policy checks as production apply.
 
-1. **Interpreted.** The model runs every step. Each case must produce its
-   expected output and writes, or its expected contract violations.
-2. **Compiled.** Steps are compiled from pass 1, then every case runs again.
-   Each must still pass.
-
-Read tools return the case's fixtures. Write tools are captured, and only
-committed writes are compared, so `writes: []` on a rejected case proves the
-held-writes rule end to end.
-
-`--live` records every model response, keyed by a hash of the exact prompt.
-Replay serves them back with no network. Prompts are serialized with sorted
-keys so they are byte-stable. If a step, a case, or the runtime's prompts
-change, a key changes, and replay fails as stale. A recording can go out of
-date, but it can't silently pass.
+`--live` records every model response keyed by a hash of the exact prompt;
+prompts are serialized with sorted keys so they're byte-stable. Replay serves
+them back offline, and fails as stale if anything that shapes a prompt changed.
 
 ## What is and isn't guaranteed
 
 Guaranteed, and tested:
 
-- A failed run has no side effects. Every write belongs to a run that passed
-  the schema and every contract. (`test_every_write_belongs_to_a_committed_booked_run`)
-- Compiled runs agree with fully interpreted runs. (`test_compiled_runs_match_interpreted_runs`)
-- Only allowlisted tools can be called.
-- Compiled code reproduced every recorded run of its step before it was
-  installed, and only produces output shapes seen while interpreting.
+- A failed run sends no writes. Every write belongs to a run that passed the
+  schema and every contract.
+- Secret values never appear in prompts, stored traces or recordings.
+- Requests reach only declared hosts; files are read and written only under
+  declared paths, after resolving.
+- Compiled code reproduced every recorded run of its step — result and writes —
+  before it was installed.
+- Compiled runs agree with fully interpreted runs (property-tested).
 - Editing a step recompiles exactly that step and the ones after it.
 - With replay, the compiled step that broke a run is the one evicted.
 
 Not guaranteed:
 
-- **Correctness beyond the cases and contracts.** Contracts check properties
-  (`amount > 0`), not that the amount is right. Compiled code is constrained by
-  the runs it must reproduce: if every recorded run had the same vendor, code
-  that hard-codes that vendor would pass. Varied cases are the defense.
-- **Judgment quality.** Judgment steps are as good as the model and the prose.
-  Cases and contracts bound them.
-- **Isolation.** Compiled code runs with `exec()` and a stripped set of
-  builtins. That is not a sandbox; a real deployment should run it in a
-  subprocess or WASM.
-- **More than one bad step at a time.** Blame evicts the first diverging
-  compiled step per run; a second is caught on a later run.
+- **Correctness beyond the cases and contracts.** Contracts check properties,
+  not exact answers, and compiled code is only as constrained as the runs it
+  must reproduce. Varied cases are the defense.
+- **Judgment quality.** As good as the model and the prose; bounded by cases
+  and contracts.
+- **Isolation of compiled code.** It runs with `exec()` and stripped builtins,
+  which is not a sandbox. Run it in a subprocess or WASM for real deployments.
+- **Atomic external writes.** Held writes are sent in order after the run
+  passes; a failure partway is reported, not rolled back.
+- **Integrations with heavy auth.** OAuth refresh flows, streaming and binary
+  formats don't fit three primitives well yet.
 
 ## Promotion
 
-`pipedream promote` turns an interactive session into a draft:
+`pipedream promote` turns a Claude Code session into a draft skill:
 deterministic where possible, the model where necessary, a person before
-anything runs in production.
-
-- Pruning is code: errors, rejections, interruptions, bookkeeping and exact
-  retries are dropped before the model sees the session.
-- Distilling is the model, which must cite the session calls behind each step.
-  Uncited steps, unmapped tools, and cited-but-unused tools become review items.
-- The tool allowlist comes from the steps' prose, not from what the session
-  happened to call.
-- The session becomes the first case: its inputs, its read results as
-  fixtures, its writes, its output.
-- Drafts are refused by `Runtime.register`, and `pipedream test` runs them.
+anything runs in production. Pruning is code; distilling is the model, citing
+the session calls behind each step; `Read`/`Write`/`WebFetch` map to the
+primitives; files the steps rely on become `references/`; permissions are
+derived from the steps; the session becomes the first case; and `REVIEW.md`
+lists what a person must confirm. Drafts can be tested but not registered.
 
 ## Next
 
-- **Write-back:** production appends evictions and contract failures, with the
-  inputs that caused them, under a `## Notes` section, so the next editing
-  session starts from what production learned.
-- **Typed compile targets** for data-shaped steps (filter, join, aggregate),
-  checked by a schema analysis, as the earlier IR-based PipeDream did.
+- **Skills calling skills**, with the callee's held writes joining the caller's.
+- **A tool skill** (e.g. `sheets-append`) built only from `http.request` and a
+  reference, with HTTP fixtures in its cases.
+- **Compiled steps as reviewed files**: write compiled code to `scripts/` in a
+  PR, stamped with the step hash, so git is the JIT cache.
+- **Production failures become draft cases**, using the recorded reads.
 - **Sandboxed execution** for compiled steps.

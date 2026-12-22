@@ -16,7 +16,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - name: Harness tests
         run: pytest
-      - name: Check processes
-        run: pipedream check processes/
-      - name: Prove processes (replays processes/recordings/, no API key)
-        run: pipedream test processes/
+      - name: Check skills
+        run: pipedream check
+      - name: Prove skills (replays each skill's recordings/, no API key)
+        run: pipedream test
