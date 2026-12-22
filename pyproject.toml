@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "fastapi>=0.110"]
+dev = ["pytest>=8", "fastapi>=0.110", "pyyaml>=6"]
+markdown-runtime = ["pyyaml>=6"]
 serve = ["fastapi>=0.110", "uvicorn>=0.27"]
 local-model = ["transformers>=4.40", "torch>=2.2"]
 
@@ -28,5 +29,5 @@ pipedream-serve = "pipedream.serve:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "markdown_runtime/tests"]
 pythonpath = ["src"]

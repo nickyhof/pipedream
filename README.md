@@ -345,4 +345,17 @@ examples/
   data/
 evals/cases/            # eval fixtures (prompt, golden IR, data, expected)
 tests/
+markdown_runtime/       # experimental: interpreter-first markdown processes (see below)
 ```
+
+## Experimental: markdown runtime
+
+[`markdown_runtime/`](markdown_runtime/) explores the opposite end of the same
+idea. PipeDream compiles plain English once, up front. The markdown runtime
+has the model *interpret* each numbered step of a markdown process: calling
+tools, making judgment calls. A per-step JIT then compiles the steps that
+behave the same every run, while steps tagged `[judgment]` stay with the
+model. Contracts gate every run, side effects are held until it passes, and a
+`promote` tool turns an interactive Claude Code session into a draft process.
+It's self-contained and doesn't change the `pipedream` package. See its
+[README](markdown_runtime/README.md) and [DESIGN](markdown_runtime/DESIGN.md).
