@@ -1,0 +1,482 @@
+"""The runtime: interpret steps with an LLM, compile the stable ones, prove every run.
+
+    for each step:
+        compiled?  run the code; on exception or unseen output shape → evict, interpret
+        else       the LLM interprets the step with the allowed tools
+    validate output ─► check `ensures`
+    pass  → commit state, flush journaled writes, count wins, compile stable steps
+    fail  → if compiled steps ran: reference run (compiled steps re-interpreted,
+            everything else replayed) → evict the first compiled step that diverged,
+            or keep the code if the reference run fails too (bad input)
+
+A failed run has no side effects: writes are journaled and flushed only after
+the output passes the schema and every contract.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import re
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable
+
+from pydantic import ValidationError
+
+from .llm import LLM
+from .process import Spec, Step, check_contracts
+
+
+def norm(obj: Any) -> Any:
+    """JSON round-trip, so the LLM and compiled code see identical values."""
+    return json.loads(json.dumps(obj, default=str))
+
+
+def shape(result: dict) -> str:
+    """Structural fingerprint of a step result: keys, value types, halt."""
+    s = sorted((k, type(v).__name__) for k, v in result.get("set", {}).items())
+    return json.dumps([s, bool(result.get("halt"))])
+
+
+# ─────────────────────────── tools ──────────────────────────────
+
+@dataclass
+class Tool:
+    name: str
+    fn: Callable[..., Any]
+    schema: dict = field(default_factory=lambda: {"type": "object"})
+    description: str = ""
+    effect: bool = False          # also forced on for names in the spec's `writes`
+
+
+class PermissionDenied(Exception): ...
+
+
+class DraftSpec(Exception): ...
+
+
+@dataclass
+class ToolGate:
+    """Enforces the allowlist and journals writes until commit."""
+    registry: dict[str, Tool]
+    allowed: set[str]
+    writes: set[str]
+    journal: list[tuple[str, dict]] = field(default_factory=list)
+    reads: list[list] = field(default_factory=list)        # [name, args, result] per read
+
+    def call(self, name: str, args: dict) -> Any:
+        if name not in self.allowed:
+            raise PermissionDenied(f"`{name}` is not in this process's `tools`")
+        tool = self.registry[name]
+        if tool.effect or name in self.writes:
+            self.journal.append((name, norm(args)))
+            return {"status": "staged"}
+        result = norm(tool.fn(**args))
+        self.reads.append([name, norm(args), result])
+        return result
+
+    def checkpoint(self) -> int:
+        return len(self.journal)
+
+    def rollback(self, mark: int) -> None:
+        del self.journal[mark:]
+
+    def flush(self) -> None:
+        for name, args in self.journal:
+            self.registry[name].fn(**args)
+        self.journal.clear()
+
+    def visible(self) -> list[Tool]:
+        return [t for n, t in self.registry.items() if n in self.allowed]
+
+
+# ─────────────────────────── store ──────────────────────────────
+
+class Store:
+    """Per-process SQLite: persistent state, per-step JIT cache, recent traces."""
+
+    def __init__(self, path: str | None = None):
+        self.db = sqlite3.connect(path or ":memory:")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS steps (
+                hash TEXT PRIMARY KEY, code TEXT, wins INT DEFAULT 0, shapes TEXT DEFAULT '[]');
+            CREATE TABLE IF NOT EXISTS traces (hash TEXT, entry TEXT, result TEXT, reads TEXT);
+        """)
+
+    def snapshot(self) -> dict:
+        return {k: json.loads(v) for k, v in self.db.execute("SELECT k, v FROM kv")}
+
+    def commit_state(self, new: dict) -> None:
+        with self.db:
+            for k, v in new.items():
+                self.db.execute("REPLACE INTO kv VALUES (?, ?)", (k, json.dumps(v, default=str)))
+
+    def reset_state(self, state: dict) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM kv")
+        self.commit_state(state)
+
+    def row(self, h: str) -> dict:
+        r = self.db.execute("SELECT code, wins, shapes FROM steps WHERE hash=?", (h,)).fetchone()
+        return {"code": r[0], "wins": r[1], "shapes": json.loads(r[2])} if r else \
+               {"code": None, "wins": 0, "shapes": []}
+
+    def record_win(self, h: str, entry: dict, result: dict, reads: list | None = None) -> int:
+        shapes = json.dumps(sorted(set(self.row(h)["shapes"]) | {shape(result)}))
+        with self.db:
+            self.db.execute("INSERT INTO steps (hash, wins, shapes) VALUES (?, 1, ?) "
+                            "ON CONFLICT(hash) DO UPDATE SET wins = wins + 1, shapes = ?", (h, shapes, shapes))
+            self.db.execute("INSERT INTO traces VALUES (?, ?, ?, ?)",
+                            (h, json.dumps(entry), json.dumps(result), json.dumps(reads or [])))
+            self.db.execute("DELETE FROM traces WHERE hash=? AND rowid NOT IN "
+                            "(SELECT rowid FROM traces WHERE hash=? ORDER BY rowid DESC LIMIT 10)", (h, h))
+        return self.row(h)["wins"]
+
+    def traces(self, h: str) -> list[tuple[dict, dict, list]]:
+        """(entry context, result, tool reads) for the step's recent successful runs."""
+        return [(json.loads(e), json.loads(r), json.loads(rd))
+                for e, r, rd in self.db.execute("SELECT entry, result, reads FROM traces WHERE hash=?", (h,))]
+
+    def set_code(self, h: str, code: str | None) -> None:
+        with self.db:
+            self.db.execute("UPDATE steps SET code=? WHERE hash=?", (code, h))
+
+    def evict(self, h: str) -> None:
+        """Drop compiled code and reset wins: the step must earn compilation again."""
+        with self.db:
+            self.db.execute("UPDATE steps SET code=NULL, wins=0 WHERE hash=?", (h,))
+
+
+# ───────────────────────── step interpreter ─────────────────────
+
+class BudgetExceeded(Exception): ...
+
+
+@dataclass
+class Budget:
+    tokens: int
+    wall: float
+    used: int = 0
+    t0: float = field(default_factory=time.monotonic)
+
+    def charge(self, n: int) -> None:
+        self.used += n
+        if self.used > self.tokens or time.monotonic() - self.t0 > self.wall:
+            raise BudgetExceeded(f"tokens={self.used}")
+
+
+STEP_SYSTEM = """You are the runtime executing ONE step of a process written in
+markdown. Do only the current step. Use only the tools provided. When the step
+is complete, call `done` with:
+  set:   new or updated context variables (use the names the step and the
+         output fields use)
+  state: persistent state updates, if the step calls for any
+  halt:  true only if the step says to stop
+Do not invent data."""
+
+DONE_SCHEMA = {"type": "object", "properties": {
+    "set": {"type": "object"}, "state": {"type": "object"}, "halt": {"type": "boolean"}},
+    "required": ["set"]}
+
+
+def interpret_step(spec: Spec, step: Step, ctx: dict, llm: LLM, gate: ToolGate, budget: Budget) -> dict:
+    outline = "\n".join(f"{'→' if s.index == step.index else ' '} {s.index}. {s.text}" for s in spec.steps)
+    tools = [{"name": t.name, "description": spec.tool_docs.get(t.name) or t.description or t.name,
+              "input_schema": t.schema} for t in gate.visible()]
+    tools.append({"name": "done", "description": "Finish this step", "input_schema": DONE_SCHEMA})
+    messages: list[dict] = [{"role": "user", "content":
+        f"# Process: {spec.name}\n{outline}\n\nCURRENT STEP {step.index}\n"
+        f"Output fields the process must end with: {list(spec.output)}\n\n"
+        f"# Context\n{json.dumps(ctx, sort_keys=True)}"}]
+
+    for _ in range(spec.budget["turns"]):
+        turn = llm.agent_turn(STEP_SYSTEM, messages, tools)
+        budget.charge(turn.get("tokens", 0))
+        if "tool" not in turn:
+            messages += [{"role": "assistant", "content": turn.get("text") or "(no text)"},
+                         {"role": "user", "content": "Call a tool or `done`."}]
+            continue
+        if turn["tool"] == "done":
+            a = turn["args"]
+            return {"set": a.get("set", {}), "state": a.get("state", {}), "halt": bool(a.get("halt"))}
+        try:
+            result = gate.call(turn["tool"], turn["args"])
+        except Exception as e:                          # tool errors go back to the model
+            result = {"error": f"{type(e).__name__}: {e}"}
+        tid = turn.get("id") or f"t{len(messages)}"
+        messages += [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": tid,
+                                               "name": turn["tool"], "input": turn["args"]}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid,
+                                          "content": json.dumps(result, sort_keys=True)}]}]
+    raise BudgetExceeded(f"step {step.index}: out of turns")
+
+
+# ─────────────────────────────── JIT ────────────────────────────
+
+COMPILE_SYSTEM = """Compile ONE step of a markdown process into Python:
+
+    def step(ctx: dict, tool) -> dict
+
+`ctx` holds JSON values; `ctx["state"]` is persistent state. Call tools only as
+tool(name, args). Return {"set": {...}, "state": {...}, "halt": bool} with the
+same keys and value types as the traces. `Decimal`, `date` and `datetime` are
+in scope. No imports, no I/O, no eval/exec. Output only the code."""
+
+_BANNED = {"eval", "exec", "compile", "open", "__import__", "getattr", "setattr",
+           "delattr", "globals", "locals", "vars", "breakpoint", "input"}
+_B = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
+_SAFE_BUILTINS = {n: _B[n] for n in (
+    "len", "str", "int", "float", "bool", "dict", "list", "tuple", "set", "min", "max",
+    "sum", "sorted", "any", "all", "round", "abs", "isinstance", "enumerate", "zip",
+    "range", "ValueError", "KeyError", "Exception")}
+
+
+def validate_compiled(code: str) -> None:
+    tree = ast.parse(code)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+            raise ValueError(f"{type(node).__name__} not allowed")
+        if isinstance(node, ast.Name) and node.id in _BANNED:
+            raise ValueError(f"banned name {node.id}")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError("private/dunder attribute access not allowed")
+    fns = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "step"]
+    if len(fns) != 1 or [a.arg for a in fns[0].args.args] != ["ctx", "tool"]:
+        raise ValueError("must define step(ctx, tool)")
+
+
+def load_compiled(code: str) -> Callable:
+    ns: dict = {"__builtins__": _SAFE_BUILTINS, "Decimal": Decimal, "date": date, "datetime": datetime}
+    exec(code, ns)   # stripped builtins + static checks; not a sandbox — see DESIGN.md
+    return ns["step"]
+
+
+class ShapeMismatch(Exception): ...
+
+
+def recorded_tools(spec: Spec, reads: list) -> Callable[[str, dict], Any]:
+    """A tool function for checking compiled code against a recorded run: reads
+    return what the interpreter saw then (live data may have changed since);
+    a read the interpreter never made is an error; writes are staged and dropped."""
+    def call(name: str, args: dict) -> Any:
+        if name not in spec.tools:
+            raise PermissionDenied(f"`{name}` is not in this process's `tools`")
+        if name in spec.writes:
+            return {"status": "staged"}
+        for n, a, result in reads:
+            if n == name and a == norm(args):
+                return result
+        raise LookupError(f"compiled code read `{name}` {args}, which the recorded run never did")
+    return call
+
+
+# ───────────────────────────── results ──────────────────────────
+
+@dataclass
+class StepTrace:
+    index: int
+    hash: str
+    mode: str                     # C compiled | I interpreted | I* compiled failed → interpreted
+    entry: dict                   # J judgment | R replayed from the attempt
+    result: dict
+    effects: list = field(default_factory=list)   # writes this step staged
+    reads: list = field(default_factory=list)     # reads this step made
+
+
+@dataclass
+class Attempt:
+    trace: list[StepTrace]
+    gate: ToolGate
+    budget: Budget
+    state_updates: dict = field(default_factory=dict)
+    output: dict | None = None
+    violations: list[str] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.output is not None
+
+    @property
+    def modes(self) -> str:
+        return " ".join(t.mode for t in self.trace)
+
+
+@dataclass
+class RunResult:
+    process: str
+    steps: str                    # e.g. "C J C", or "C J C → I R I" after a reference run
+    output: dict | None
+    violations: list[str] = field(default_factory=list)
+    error: str | None = None
+    evicted: list[int] = field(default_factory=list)
+    note: str = ""
+    tokens: int = 0               # LLM tokens, reference runs included
+
+    @property
+    def ok(self) -> bool:
+        return self.output is not None
+
+    def __str__(self) -> str:
+        bits = [f"[{self.steps}]", f"tok={self.tokens}"]
+        if self.output:
+            bits.append(json.dumps(norm(self.output)))
+        if self.violations:
+            bits.append(f"violations={self.violations}")
+        if self.error:
+            bits.append(f"error={self.error}")
+        if self.evicted:
+            bits.append(f"evicted steps {self.evicted}")
+        if self.note:
+            bits.append(self.note)
+        return "  ".join(bits)
+
+
+# ───────────────────────────── runtime ──────────────────────────
+
+class Runtime:
+    def __init__(self, llm: LLM, tools: list[Tool], auto_compile: bool = True):
+        self.llm = llm
+        self.tools = {t.name: t for t in tools}
+        self.auto_compile = auto_compile      # False: collect traces, compile via compile_steps()
+        self.specs: list[Spec] = []
+        self.stores: dict[str, Store] = {}
+
+    def register(self, spec: Spec | str | Path, allow_draft: bool = False, store: Store | None = None) -> Spec:
+        spec = spec if isinstance(spec, Spec) else Spec.load(spec)
+        if spec.status == "draft" and not allow_draft:
+            raise DraftSpec(f"{spec.name} is a draft — review it, then set `status: active`")
+        if missing := set(spec.tools) - self.tools.keys():
+            raise ValueError(f"{spec.name}: no implementation for tools {sorted(missing)}")
+        self.specs.append(spec)
+        self.stores[spec.name] = store or Store(spec.state_path)
+        return spec
+
+    def dispatch(self, event: str, payload: dict) -> list[RunResult]:
+        return [self.run(s, payload) for s in self.specs if s.matches(event, payload)]
+
+    # ---- one run ----
+    def run(self, spec: Spec, inp: dict) -> RunResult:
+        store = self.stores[spec.name]
+        att = self._execute(spec, store, inp)
+        evicted = [t.index for t in att.trace if t.mode == "I*"]
+
+        if att.ok:
+            self._commit(spec, store, att)
+            return self._result(spec, att, evicted)
+        if not any(t.mode == "C" for t in att.trace):
+            return self._result(spec, att, evicted)
+
+        # Blame: re-interpret the compiled steps, replay everything else.
+        ref = self._execute(spec, store, inp, use_compiled=False,
+                            replay={t.index: t for t in att.trace if t.mode != "C"})
+        tokens = att.budget.used + ref.budget.used
+        if not ref.ok:
+            r = self._result(spec, ref, evicted, tokens=tokens,
+                             note="fails without compiled code too → input, not the JIT; code kept")
+        else:
+            blamed = next((a for a, b in zip(att.trace, ref.trace) if a.result != b.result), None)
+            if blamed and blamed.mode == "C":
+                store.evict(blamed.hash)
+                evicted.append(blamed.index)
+            self._commit(spec, store, ref)
+            r = self._result(spec, ref, evicted, tokens=tokens,
+                             note=f"compiled run failed {att.violations or att.error}; "
+                                  f"committed the reference run")
+        r.steps = f"{att.modes} → {r.steps}"
+        return r
+
+    def _execute(self, spec: Spec, store: Store, inp: dict, use_compiled: bool = True,
+                 replay: dict[int, StepTrace] | None = None) -> Attempt:
+        gate = ToolGate(self.tools, set(spec.tools), set(spec.writes))
+        att = Attempt([], gate, Budget(spec.budget["tokens"], spec.budget["wall"]))
+        ctx: dict = {**norm(inp), "state": store.snapshot()}   # typed `inp` kept for contracts
+
+        try:
+            for step in spec.steps:
+                entry = norm(ctx)
+                mark, rmark = gate.checkpoint(), len(gate.reads)
+                mode, result = ("J" if step.judgment else "I"), None
+                code = store.row(step.hash)["code"] if use_compiled and not step.judgment else None
+
+                if replay and (prev := replay.get(step.index)) and prev.entry == entry:
+                    result, mode = prev.result, "R"
+                    gate.journal.extend(prev.effects)
+                elif code:
+                    try:
+                        result = norm(load_compiled(code)(dict(entry), gate.call))
+                        if shape(result) not in store.row(step.hash)["shapes"]:
+                            raise ShapeMismatch(shape(result))
+                        mode = "C"
+                    except Exception:
+                        gate.rollback(mark)                    # discard this step's staged writes
+                        store.evict(step.hash)
+                        result, mode = None, "I*"
+                if result is None:
+                    result = norm(interpret_step(spec, step, entry, self.llm, gate, att.budget))
+
+                ctx.update(result.get("set", {}))
+                att.state_updates.update(result.get("state", {}))
+                ctx["state"] = {**ctx["state"], **result.get("state", {})}
+                att.trace.append(StepTrace(step.index, step.hash, mode, entry, result,
+                                           list(gate.journal[mark:]), list(gate.reads[rmark:])))
+                if result.get("halt"):
+                    break
+            out = spec.output_model.model_validate({k: ctx.get(k) for k in spec.output})
+        except (ValidationError, BudgetExceeded) as e:
+            att.error = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+            return att
+
+        att.violations = check_contracts(spec.ensures, {**inp, **out.model_dump()})
+        if not att.violations:
+            att.output = out.model_dump()
+        return att
+
+    def _commit(self, spec: Spec, store: Store, att: Attempt) -> None:
+        store.commit_state(att.state_updates)
+        att.gate.flush()
+        for t in att.trace:
+            step = spec.steps[t.index - 1]
+            if t.mode in ("I", "I*", "R") and not step.judgment:
+                wins = store.record_win(t.hash, t.entry, t.result, t.reads)
+                if self.auto_compile and wins >= spec.jit_after and not store.row(t.hash)["code"]:
+                    self.compile_step(spec, step)
+
+    def compile_step(self, spec: Spec, step: Step) -> bool:
+        """Ask the LLM for code; install it only if it reproduces every recorded trace."""
+        store = self.stores[spec.name]
+        traces = store.traces(step.hash)
+        if step.judgment or not traces:
+            return False
+        dump = lambda x: json.dumps(x, sort_keys=True)       # prompts must be byte-stable for recordings
+        examples = "\n".join(f"entry: {dump(e)}\ntool reads: {dump(rd)}\nresult: {dump(r)}" for e, r, rd in traces)
+        code = self.llm.complete(COMPILE_SYSTEM,
+            f"# Process: {spec.name}\nTools: {spec.tools}\n\nSTEP {step.index}: {step.text}\n\n"
+            f"# Traces\n{examples}")
+        code = re.sub(r"^```(?:python)?|```$", "", code.strip(), flags=re.M).strip()
+        try:
+            validate_compiled(code)
+            fn = load_compiled(code)
+            for entry, expected, reads in traces:
+                if norm(fn(dict(entry), recorded_tools(spec, reads))) != expected:
+                    return False
+        except Exception:
+            return False
+        store.set_code(step.hash, code)
+        return True
+
+    def compile_steps(self, spec: Spec) -> list[int]:
+        """Compile every non-judgment step that has traces. Returns the compiled step numbers."""
+        return [s.index for s in spec.steps if self.compile_step(spec, s)]
+
+    @staticmethod
+    def _result(spec: Spec, att: Attempt, evicted: list[int], note: str = "",
+                tokens: int | None = None) -> RunResult:
+        return RunResult(spec.name, att.modes, att.output, att.violations, att.error,
+                         sorted(set(evicted)), note, att.budget.used if tokens is None else tokens)
