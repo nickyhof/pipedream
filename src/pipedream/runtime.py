@@ -11,6 +11,11 @@
 
 A failed run has no side effects: writes are journaled and flushed only after
 the output passes the schema and every contract.
+
+A step can call another skill as the tool `skills.<name>`. The callee runs with
+its own permissions, steps and JIT, but it doesn't commit: its held writes join
+the caller's journal, and its state and wins are settled only when the
+outermost run commits. So nothing anywhere is written unless everything passes.
 """
 from __future__ import annotations
 
@@ -52,6 +57,7 @@ class Tool:
     description: str = ""
     effect: bool | Callable[[dict], bool] = False   # True, or decided per call (http: POST yes, GET no)
     check: Callable[[dict], Any] | None = None      # policy check, run before the call is made or held
+    skill: Spec | None = None                       # set for `skills.<name>` tools
 
     def is_write(self, args: dict, writes: set[str] = frozenset()) -> bool:
         return self.name in writes or (self.effect(args) if callable(self.effect) else bool(self.effect))
@@ -63,47 +69,66 @@ class PermissionDenied(Exception): ...
 class DraftSpec(Exception): ...
 
 
+class SkillFailed(Exception):
+    """A called skill failed its schema or contracts; the caller sees this as a tool error."""
+
+
 @dataclass
 class ToolGate:
-    """Enforces the allowlist and journals writes until commit."""
+    """Enforces the allowlist and journals writes until commit.
+
+    Journal entries carry the tool that will perform them, so a write staged by
+    a called skill is later sent with that skill's own policy."""
     registry: dict[str, Tool]
     allowed: set[str]
     writes: set[str]
-    journal: list[tuple[str, dict]] = field(default_factory=list)
-    reads: list[list] = field(default_factory=list)        # [name, args, result] per read
+    call_skill: Callable | None = None
+    budget: Budget | None = None
+    journal: list[tuple[str, dict, Tool]] = field(default_factory=list)
+    reads: list[list] = field(default_factory=list)        # [name, args, result(, nested writes)]
+    settles: list[Callable[[], None]] = field(default_factory=list)   # called skills, settled at commit
 
     def call(self, name: str, args: dict) -> Any:
         if name not in self.allowed:
             raise PermissionDenied(f"`{name}` is not in this process's `allowed-tools`")
         tool = self.registry[name]
+        if tool.skill is not None:
+            result, entries, settle, tokens = self.call_skill(tool.skill, norm(args))
+            self.journal.extend(entries)
+            self.settles.append(settle)
+            if self.budget:
+                self.budget.used += tokens
+            self.reads.append([name, norm(args), result, [[n, a] for n, a, _ in entries]])
+            return result
         if tool.check:
             tool.check(args)                              # PolicyError goes back to the caller
         if tool.is_write(args, self.writes):
-            self.journal.append((name, norm(args)))
+            self.journal.append((name, norm(args), tool))
             return {"status": "staged"}
         result = norm(tool.fn(**args))
         self.reads.append([name, norm(args), result])
         return result
 
-    def checkpoint(self) -> int:
-        return len(self.journal)
+    def checkpoint(self) -> tuple[int, int]:
+        return len(self.journal), len(self.settles)
 
-    def rollback(self, mark: int) -> None:
-        del self.journal[mark:]
+    def rollback(self, mark: tuple[int, int]) -> None:
+        del self.journal[mark[0]:]
+        del self.settles[mark[1]:]
 
     def flush(self) -> list[str]:
         """Run the held writes, in order. Returns errors; a write that fails stops the rest."""
         errors = []
-        for i, (name, args) in enumerate(self.journal):
+        for i, (name, args, tool) in enumerate(self.journal):
             try:
-                result = self.registry[name].fn(**args)
+                result = tool.fn(**args)
             except Exception as e:
                 errors.append(f"{name} failed: {type(e).__name__}: {e}")
-                errors += [f"{n} not run" for n, _ in self.journal[i + 1:]]
+                errors += [f"{n} not run" for n, _, _ in self.journal[i + 1:]]
                 break
             if isinstance(result, dict) and isinstance(result.get("status"), int) and result["status"] >= 400:
                 errors.append(f"{name} returned HTTP {result['status']}")
-                errors += [f"{n} not run" for n, _ in self.journal[i + 1:]]
+                errors += [f"{n} not run" for n, _, _ in self.journal[i + 1:]]
                 break
         self.journal.clear()
         return errors
@@ -292,13 +317,15 @@ def recorded_tools(spec: Spec, tools: dict[str, Tool], reads: list,
             raise PermissionDenied(f"`{name}` is not in this process's `allowed-tools`")
         if tools[name].check:
             tools[name].check(args)
-        if tools[name].is_write(args, set(spec.writes)):
+        if tools[name].skill is None and tools[name].is_write(args, set(spec.writes)):
             staged.append([name, norm(args)])
             return {"status": "staged"}
-        for n, a, result in reads:
+        for entry in reads:
+            n, a, result = entry[:3]
             if n == name and a == norm(args):
+                staged.extend(entry[3] if len(entry) > 3 else [])   # a called skill's writes
                 return result
-        raise LookupError(f"compiled code read `{name}` {args}, which the recorded run never did")
+        raise LookupError(f"compiled code called `{name}` {args}, which the recorded run never did")
     return call
 
 
@@ -311,8 +338,9 @@ class StepTrace:
     mode: str                     # C compiled | I interpreted | I* compiled failed → interpreted
     entry: dict                   # J judgment | R replayed from the attempt
     result: dict
-    effects: list = field(default_factory=list)   # writes this step staged
-    reads: list = field(default_factory=list)     # reads this step made
+    effects: list = field(default_factory=list)   # writes this step staged (name, args, tool)
+    reads: list = field(default_factory=list)     # reads and skill calls this step made
+    settles: list = field(default_factory=list)   # called skills to settle at commit
 
 
 @dataclass
@@ -374,24 +402,38 @@ class Runtime:
     own `hosts`, `files` and `secrets`, plus any extra tools passed in here."""
 
     def __init__(self, llm: LLM, tools: list[Tool] = (), root: str | Path = ".",
-                 env: dict[str, str] | None = None, transport=None, auto_compile: bool = True):
+                 env: dict[str, str] | None = None, transport=None, auto_compile: bool = True,
+                 primitives_for: Callable[[Spec], list[Tool]] | None = None):
         self.llm = llm
         self.extra = {t.name: t for t in tools}
         self.root, self.env, self.transport = Path(root), env, transport
         self.auto_compile = auto_compile      # False: collect traces, compile via compile_steps()
+        self.primitives_for = primitives_for  # override how primitives are built (cases use fixtures)
         self.specs: list[Spec] = []
         self.stores: dict[str, Store] = {}
         self.toolsets: dict[str, dict[str, Tool]] = {}
 
     def register(self, spec: Spec | str | Path, allow_draft: bool = False, store: Store | None = None,
-                 primitives: list[Tool] | None = None) -> Spec:
+                 primitives: list[Tool] | None = None, _calling: tuple[str, ...] = ()) -> Spec:
+        """Register a skill, and every skill it calls (found next to it as `../<name>/`)."""
         from .primitives import make_primitives, urllib_transport
         spec = spec if isinstance(spec, Spec) else Spec.load(spec)
+        if spec.name in _calling:
+            raise ValueError(f"skills call each other in a cycle: {' → '.join(_calling + (spec.name,))}")
+        if spec.name in self.toolsets:
+            return next(s for s in self.specs if s.name == spec.name)
         if spec.status == "draft" and not allow_draft:
             raise DraftSpec(f"{spec.name} is a draft — review it, then set `status: active`")
         if primitives is None:
-            primitives = make_primitives(spec, self.root, self.env, self.transport or urllib_transport)
-        toolset = {**{t.name: t for t in primitives}, **self.extra}
+            primitives = (self.primitives_for(spec) if self.primitives_for else
+                          make_primitives(spec, self.root, self.env, self.transport or urllib_transport))
+        skills = {}
+        for t in spec.tools:
+            if t.startswith("skills."):
+                callee = self.register(spec.dir.parent / t.removeprefix("skills."), allow_draft,
+                                       _calling=_calling + (spec.name,))
+                skills[t] = Tool(t, None, callee.input_schema(), callee.description, skill=callee)
+        toolset = {**{t.name: t for t in primitives}, **skills, **self.extra}
         if missing := set(spec.tools) - toolset.keys():
             raise ValueError(f"{spec.name}: no implementation for tools {sorted(missing)}")
         self.specs.append(spec)
@@ -404,21 +446,41 @@ class Runtime:
 
     # ---- one run ----
     def run(self, spec: Spec, inp: dict) -> RunResult:
+        final, r = self._run(spec, inp)
+        if final:
+            r.write_errors = self._commit(spec, self.stores[spec.name], final)
+        return r
+
+    def _call_skill(self, callee: Spec, args: dict):
+        """Run a called skill without committing. Returns its output, its held writes,
+        a function that settles it when the caller commits, and the tokens it used."""
+        try:
+            typed = callee.input_model.model_validate(args).model_dump() if callee.input else args
+        except ValidationError as e:
+            raise SkillFailed(f"`skills.{callee.name}` input: {str(e).splitlines()[0]}") from None
+        final, r = self._run(callee, typed)
+        if not final:
+            raise SkillFailed(f"`skills.{callee.name}` failed: {r.violations or r.error}")
+        store = self.stores[callee.name]
+        return norm(final.output), list(final.gate.journal), lambda: self._settle(callee, store, final), r.tokens
+
+    def _run(self, spec: Spec, inp: dict) -> tuple[Attempt | None, RunResult]:
+        """Execute, with blame if compiled steps broke a contract. Returns the attempt
+        to commit (None if the run failed) and the result. Commits nothing."""
         store = self.stores[spec.name]
         att = self._execute(spec, store, inp)
         evicted = [t.index for t in att.trace if t.mode == "I*"]
 
         if att.ok:
-            r = self._result(spec, att, evicted)
-            r.write_errors = self._commit(spec, store, att)
-            return r
+            return att, self._result(spec, att, evicted)
         if not any(t.mode == "C" for t in att.trace):
-            return self._result(spec, att, evicted)
+            return None, self._result(spec, att, evicted)
 
         # Blame: re-interpret the compiled steps, replay everything else.
         ref = self._execute(spec, store, inp, use_compiled=False,
                             replay={t.index: t for t in att.trace if t.mode != "C"})
         tokens = att.budget.used + ref.budget.used
+        final = None
         if not ref.ok:
             r = self._result(spec, ref, evicted, tokens=tokens,
                              note="fails without compiled code too → input, not the JIT; code kept")
@@ -427,18 +489,18 @@ class Runtime:
             if blamed and blamed.mode == "C":
                 store.evict(blamed.hash)
                 evicted.append(blamed.index)
-            errors = self._commit(spec, store, ref)
+            final = ref
             r = self._result(spec, ref, evicted, tokens=tokens,
                              note=f"compiled run failed {att.violations or att.error}; "
                                   f"committed the reference run")
-            r.write_errors = errors
         r.steps = f"{att.modes} → {r.steps}"
-        return r
+        return final, r
 
     def _execute(self, spec: Spec, store: Store, inp: dict, use_compiled: bool = True,
                  replay: dict[int, StepTrace] | None = None) -> Attempt:
-        gate = ToolGate(self.toolsets[spec.name], set(spec.tools), set(spec.writes))
-        att = Attempt([], gate, Budget(spec.budget["tokens"], spec.budget["wall"]))
+        budget = Budget(spec.budget["tokens"], spec.budget["wall"])
+        gate = ToolGate(self.toolsets[spec.name], set(spec.tools), set(spec.writes), self._call_skill, budget)
+        att = Attempt([], gate, budget)
         ctx: dict = {**norm(inp), "state": store.snapshot()}   # typed `inp` kept for contracts
 
         try:
@@ -451,6 +513,7 @@ class Runtime:
                 if replay and (prev := replay.get(step.index)) and prev.entry == entry:
                     result, mode = prev.result, "R"
                     gate.journal.extend(prev.effects)
+                    gate.settles.extend(prev.settles)
                 elif code:
                     try:
                         result = norm(load_compiled(code)(dict(entry), gate.call))
@@ -468,7 +531,8 @@ class Runtime:
                 att.state_updates.update(result.get("state", {}))
                 ctx["state"] = {**ctx["state"], **result.get("state", {})}
                 att.trace.append(StepTrace(step.index, step.hash, mode, entry, result,
-                                           list(gate.journal[mark:]), list(gate.reads[rmark:])))
+                                           list(gate.journal[mark[0]:]), list(gate.reads[rmark:]),
+                                           list(gate.settles[mark[1]:])))
                 if result.get("halt"):
                     break
             out = spec.output_model.model_validate({k: ctx.get(k) for k in spec.output})
@@ -482,15 +546,22 @@ class Runtime:
         return att
 
     def _commit(self, spec: Spec, store: Store, att: Attempt) -> list[str]:
-        store.commit_state(att.state_updates)
+        """Send every held write (called skills' included), then settle state and wins."""
         errors = att.gate.flush()
+        self._settle(spec, store, att)
+        return errors
+
+    def _settle(self, spec: Spec, store: Store, att: Attempt) -> None:
+        store.commit_state(att.state_updates)
+        for settle in att.gate.settles:
+            settle()
         for t in att.trace:
             step = spec.steps[t.index - 1]
             if t.mode in ("I", "I*", "R") and not step.judgment:
-                wins = store.record_win(t.hash, t.entry, t.result, t.reads, norm(t.effects))
+                writes = norm([[n, a] for n, a, _ in t.effects])
+                wins = store.record_win(t.hash, t.entry, t.result, t.reads, writes)
                 if self.auto_compile and wins >= spec.jit_after and not store.row(t.hash)["code"]:
                     self.compile_step(spec, step)
-        return errors
 
     def compile_step(self, spec: Spec, step: Step) -> bool:
         """Ask the LLM for code; install it only if it reproduces every recorded trace."""

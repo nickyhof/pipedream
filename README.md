@@ -16,10 +16,12 @@ production.
 ```
 .claude/skills/invoice-triage/
   SKILL.md         standard skill: name, description, allowed-tools, steps
-  process.yaml     output, contracts, hosts, files, secrets
+  process.yaml     input, output, contracts, hosts, files, secrets
   cases.md         what "right" means, one YAML block per case
   references/      context the steps read (here: the vendor list)
   recordings/      recorded model responses; CI replays them
+.claude/skills/ledger-append/
+  …                a skill invoice-triage calls to write the ledger
 ```
 
 ## Quickstart
@@ -39,11 +41,12 @@ the tests use; a live run looks the same):
 
 ```
 invoice-triage — 4 case(s) · compiled steps 1, 3 · judgment 2
+  calls ledger-append — compiled steps 1
   ✓ Known vendor is booked                             interpreted [I J I]   compiled [C J C]
   ✓ Name variant matches the listed vendor             interpreted [I J I]   compiled [C J C]
   ✓ Unknown vendor goes to review and writes nothing   interpreted [I J]     compiled [C J]
   ✓ Negative total is rejected with no side effects    interpreted [I J I]   compiled [C J C → I R I]
-  tokens: interpreted 3,850 · compiled 1,800 (-53%)
+  tokens: interpreted 4,660 · compiled 1,800 (-61%)
 ```
 
 `I` interpreted · `J` judgment (always the model) · `C` compiled · `I*` compiled
@@ -64,22 +67,23 @@ output field names; tag a step `[judgment]` when it needs discretion every time
 ---
 name: invoice-triage
 description: Book an incoming invoice to the accounts-payable ledger if it's from a known vendor, otherwise send it to review.
-allowed-tools: files.read files.write
+allowed-tools: files.read skills.ledger-append
 ---
 ## Steps
 
 1. Read the invoice at `attachment` with `files.read`. Set `vendor`, `amount` and `due`.
 2. Read `references/vendors.md` with `files.read` and match `vendor` against it.
    If none matches, set `status` to "review" and stop. [judgment]
-3. Append `vendor,amount,due` and a newline to `/ledger/ap.csv` with `files.write`,
-   with `append` set to true. Set `status` to "booked".
+3. Record the invoice with `skills.ledger-append`, passing `ledger` "ap" and
+   `fields` [vendor, amount, due]. Set `status` to "booked".
 ```
 
 **`process.yaml`** is what makes the skill runnable:
 
 | Key | Meaning |
 | --- | --- |
-| `output` | Result fields and types: `str int float bool Decimal date datetime`. |
+| `input` | Typed input fields. Required for skills that other skills call; it becomes their tool schema. |
+| `output` | Result fields and types: `str int float bool Decimal date datetime list dict`. |
 | `ensures` | Contracts over the input and output: comparisons, `and/or/not`, arithmetic, `in`, list literals. |
 | `hosts` | The only hosts `http.request` may reach (HTTPS only). |
 | `files.read` / `files.write` | Repo folders (from `/`) the primitives may read or write. The skill's own folder is always readable. |
@@ -120,8 +124,25 @@ Skills touch the world only through three tools built into the runtime:
   refused, not matched as `/inbox/`.
 
 Extra tools can still be passed to `Runtime(tools=[...])` if a skill needs one,
-but the aim is that everything is expressible with these three plus the skill's
-references.
+but the aim is that everything is expressible with these three, the skill's
+references, and other skills.
+
+## Skills calling skills
+
+A step can call another runnable skill as the tool `skills.<name>`, found next
+to it in `.claude/skills/<name>/`. Invoice-triage lists `skills.ledger-append`
+in its `allowed-tools` instead of `files.write`, so it can't write any file
+itself; only ledger-append can, and only under `/ledger/`.
+
+- The called skill runs with **its own** permissions, steps, contracts and
+  compiled code. Its declared `input` is the tool's schema and is validated.
+- Its writes **join the caller's held writes**: nothing is written unless the
+  outermost run passes. Its state and compile progress are settled then too.
+- If it fails its contracts, the caller gets a tool error. A compiled caller
+  step can't ignore that: the call raises.
+- Its tokens count toward the caller's run. Cycles are refused at registration.
+- `pipedream test` on the caller compiles the called skill's steps too, and the
+  caller's cases check the writes it makes.
 
 ## How the proof works
 
@@ -174,7 +195,7 @@ to the primitives; anything else (MCP tools, `Bash`) becomes a review item.
 src/pipedream/
   process.py           skill format, contracts, static check
   primitives.py        files.read, files.write, http.request; secrets; policy
-  runtime.py           interpreter, per-step JIT, blame, held writes, state
+  runtime.py           interpreter, per-step JIT, blame, held writes, skill calls, state
   cases.py             two-pass case runner
   llm.py               Anthropic backend; record and replay
   promote.py           session → draft skill
@@ -185,6 +206,6 @@ DESIGN.md              why it works this way, what is and isn't guaranteed
 
 ## Status
 
-Experimental; see [DESIGN.md](DESIGN.md). The example skill has no recording
-yet: run `pipedream test --live` once with an API key and commit
-`.claude/skills/invoice-triage/recordings/`.
+Experimental; see [DESIGN.md](DESIGN.md). The example skills have no
+recordings yet: run `pipedream test --live` once with an API key and commit
+each skill's `recordings/` folder.

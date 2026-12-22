@@ -3,7 +3,7 @@ import shutil
 
 import pytest
 
-from fakes import NAIVE_STEP1, OVERWRITE_STEP3, SKILL, WRONG_VENDOR_STEP1, InvoiceLLM
+from fakes import NAIVE_STEP1, OVERWRITE_LEDGER_STEP, SKILL, WRONG_VENDOR_STEP1, InvoiceLLM
 from pipedream import cli
 from pipedream.cases import matches, run_cases
 from pipedream.llm import Recording, StaleRecording
@@ -12,7 +12,7 @@ from pipedream.process import Spec
 
 def copy_skill(tmp_path, old=None, new=None, file="cases.md"):
     d = tmp_path / "skills" / "invoice-triage"
-    shutil.copytree(SKILL, d, ignore=shutil.ignore_patterns("recordings"))
+    shutil.copytree(SKILL.parent, d.parent, ignore=shutil.ignore_patterns("recordings"))
     if old:
         assert old in (d / file).read_text()
         (d / file).write_text((d / file).read_text().replace(old, new))
@@ -22,12 +22,13 @@ def copy_skill(tmp_path, old=None, new=None, file="cases.md"):
 def test_example_cases_pass_interpreted_and_compiled():
     report = run_cases(Spec.load(SKILL), InvoiceLLM())
     assert report.ok, report.render()
-    assert report.compiled_steps == [1, 3]
+    assert report.compiled_steps == [1, 3] and report.callees == {"ledger-append": [1]}
     modes = {c.title: (c.interpreted.steps, c.compiled.steps) for c in report.cases}
     assert modes["Known vendor is booked"] == ("I J I", "C J C")
     assert modes["Unknown vendor goes to review and writes nothing"] == ("I J", "C J")
     assert modes["Negative total is rejected with no side effects"][1] == "C J C → I R I"
     assert "compiled steps 1, 3 · judgment 2" in report.render()
+    assert "calls ledger-append — compiled steps 1" in report.render()
 
 
 def test_a_wrong_expectation_fails_the_case(tmp_path):
@@ -53,8 +54,8 @@ def test_writes_match_on_listed_fields():
 def test_compiled_code_with_a_different_write_is_rejected():
     """Overwriting the ledger instead of appending returns the same result. It is
     still rejected: compiled code must reproduce the recorded writes too."""
-    report = run_cases(Spec.load(SKILL), InvoiceLLM(step3_code=OVERWRITE_STEP3))
-    assert report.ok and report.compiled_steps == [1]
+    report = run_cases(Spec.load(SKILL), InvoiceLLM(ledger_code=OVERWRITE_LEDGER_STEP))
+    assert report.ok and report.callees == {"ledger-append": []}
 
 
 def test_wrong_compiled_code_is_rejected_before_it_runs():
@@ -81,7 +82,7 @@ def test_recording_replays_offline_and_detects_staleness(tmp_path):
     live.save("fake")
     assert run_cases(Spec.load(SKILL), Recording(rec)).ok             # no model at all
 
-    d = copy_skill(tmp_path, "Set `status`\n   to \"booked\".", "Then set `status`\n   to \"booked\".", "SKILL.md")
+    d = copy_skill(tmp_path, "Set `status` to \"booked\".", "Then set `status` to \"booked\".", "SKILL.md")
     with pytest.raises(StaleRecording):
         run_cases(Spec.load(d), Recording(rec))
 
@@ -106,3 +107,10 @@ def test_cli_check_and_test(tmp_path, capsys):
 
 def test_repo_skills_pass_check():
     assert cli.main(["check", str(SKILL.parent)]) == 0
+
+
+def test_ledger_skill_passes_its_own_cases():
+    from fakes import LEDGER_SKILL
+    report = run_cases(Spec.load(LEDGER_SKILL), InvoiceLLM())
+    assert report.ok, report.render()
+    assert [c.compiled.steps for c in report.cases] == ["C", "C", "C → I"]

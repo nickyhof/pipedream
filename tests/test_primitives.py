@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from fakes import LEAKY_NOTIFY_STEP, SKILL, FakeTransport, NotifyLLM, write_notify_skill
+from fakes import LEAKY_NOTIFY_STEP, LEDGER_SKILL, SKILL, FakeTransport, NotifyLLM, write_notify_skill
 from pipedream.cases import run_cases
 from pipedream.primitives import PolicyError, check_http, check_path, make_primitives, scrub, substitute
 from pipedream.process import Spec, check
@@ -15,6 +15,11 @@ ENV = {"HOOK_TOKEN": "tok-SECRET", "UNRELATED": "nope"}
 @pytest.fixture
 def invoice():
     return Spec.load(SKILL)
+
+
+@pytest.fixture
+def ledger():
+    return Spec.load(LEDGER_SKILL)
 
 
 @pytest.fixture
@@ -53,19 +58,24 @@ def test_files_read_policy(invoice, repo, path, error):
         check_path(invoice, path, write=False, root=repo)
 
 
-def test_files_write_policy(invoice, repo):
-    assert check_path(invoice, "/ledger/ap.csv", write=True, root=repo) == (repo / "ledger" / "ap.csv").resolve()
-    invoice.files_write = ["/ledger/", "/.claude/"]
+def test_files_write_policy(ledger, repo):
+    assert check_path(ledger, "/ledger/ap.csv", write=True, root=repo) == (repo / "ledger" / "ap.csv").resolve()
+    ledger.files_write = ["/ledger/", "/.claude/"]
     with pytest.raises(PolicyError, match="inside .claude"):
-        check_path(invoice, "/.claude/skills/x.md", write=True, root=repo)
+        check_path(ledger, "/.claude/skills/x.md", write=True, root=repo)
     with pytest.raises(PolicyError, match="read-only"):
-        check_path(invoice, "references/vendors.md", write=True, root=repo)
+        check_path(ledger, "SKILL.md", write=True, root=repo)
     with pytest.raises(PolicyError, match="not under"):
-        check_path(invoice, "/inbox/a.txt", write=True, root=repo)
+        check_path(ledger, "/inbox/a.txt", write=True, root=repo)
 
 
-def test_files_write_appends_or_replaces(invoice, repo):
-    write = tools(invoice, repo)["files.write"]
+def test_skill_without_write_permission_cannot_write(invoice, repo):
+    with pytest.raises(PolicyError, match="not under `files.write`"):
+        check_path(invoice, "/ledger/ap.csv", write=True, root=repo)
+
+
+def test_files_write_appends_or_replaces(ledger, repo):
+    write = tools(ledger, repo)["files.write"]
     write.fn(path="/ledger/ap.csv", text="a\n", append=True)
     write.fn(path="/ledger/ap.csv", text="b\n", append=True)
     assert (repo / "ledger" / "ap.csv").read_text() == "a\nb\n"

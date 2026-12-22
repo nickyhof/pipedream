@@ -62,6 +62,31 @@ The rules live in the primitives, not the prompt:
 Policy errors go back to the model as tool errors, so it can correct itself; a
 compiled step that hits one is evicted.
 
+## Skills calling skills
+
+A step can call another runnable skill as the tool `skills.<name>`, resolved to
+the sibling folder `../<name>/`. This is how integrations compose without
+widening anyone's permissions: invoice-triage can't write files at all; it
+calls ledger-append, which can write only under `/ledger/`.
+
+- **Isolation.** The callee runs with its own policy, steps, contracts, JIT and
+  store. Its `input` (required for callable skills) is the tool's schema and is
+  validated before it runs.
+- **One commit.** A call runs the callee — blame included — but doesn't commit
+  it. Its held writes join the caller's journal, each carrying the tool that
+  will send it, so it's sent with the callee's policy. Its state and wins are
+  settled when the outermost run commits. If any level fails, nothing is written.
+- **Failure.** A callee that fails its schema or contracts raises a tool error.
+  The interpreter shows it to the model; in compiled code the call raises, so
+  the code can't carry on as if it had succeeded.
+- **Compiling callers.** A call is recorded like a read, together with the
+  writes the callee staged. Compiled caller code must make the same call with
+  the same arguments, and the callee's writes count as its writes when compared.
+- **Replay.** A replayed step brings back its callee's writes and settlement
+  without running the callee again.
+- **Accounting and safety.** Callee tokens count toward the caller's run.
+  Cycles are refused at registration.
+
 ## A run
 
 ```
@@ -141,7 +166,9 @@ them back offline, and fails as stale if anything that shapes a prompt changed.
 Guaranteed, and tested:
 
 - A failed run sends no writes. Every write belongs to a run that passed the
-  schema and every contract.
+  schema and every contract — including writes made by skills it called.
+- A skill can only use its own `allowed-tools`; calling another skill doesn't
+  give the caller that skill's permissions.
 - Secret values never appear in prompts, stored traces or recordings.
 - Requests reach only declared hosts; files are read and written only under
   declared paths, after resolving.
@@ -177,10 +204,10 @@ lists what a person must confirm. Drafts can be tested but not registered.
 
 ## Next
 
-- **Skills calling skills**, with the callee's held writes joining the caller's.
-- **A tool skill** built only from `http.request` and a reference (the API's
-  docs), with HTTP fixtures in its cases. Services that use OAuth need a way to
-  mint short-lived tokens first, likely a small `oauth.token` primitive.
+- **A tool skill over HTTP**, like ledger-append but built only from
+  `http.request` and a reference (the API's docs), with HTTP fixtures in its
+  cases. Services that use OAuth need a way to mint short-lived tokens first,
+  likely a small `oauth.token` primitive.
 - **Compiled steps as reviewed files**: write compiled code to `scripts/` in a
   PR, stamped with the step hash, so git is the JIT cache.
 - **Production failures become draft cases**, using the recorded reads.

@@ -30,7 +30,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 TYPES = {"str": str, "int": int, "float": float, "bool": bool,
-         "Decimal": Decimal, "date": date, "datetime": datetime}
+         "Decimal": Decimal, "date": date, "datetime": datetime, "list": list, "dict": dict}
+JSON_TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean",
+              "Decimal": "string", "date": "string", "datetime": "string", "list": "array", "dict": "object"}
 PRIMITIVES = {"files.read", "files.write", "http.request"}
 SKILL_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 SECRET_REF = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
@@ -92,6 +94,8 @@ class Spec:
     tools: list[str]              # allowed-tools: primitives and any host-provided tools
     tool_docs: dict[str, str]     # descriptions for host-provided tools
     writes: list[str]             # host-provided tools with side effects
+    input: dict[str, str]         # typed input; required for skills that other skills call
+    input_model: type[BaseModel]
     output: dict[str, str]
     output_model: type[BaseModel]
     ensures: list[str]
@@ -135,8 +139,9 @@ class Spec:
             raise ValueError(f"{skill}: `description` is required, at most 1024 chars")
         if "output" not in p:
             raise ValueError(f"{proc}: needs `output`")
-        if bad := {v for v in p["output"].values() if v not in TYPES}:
-            raise ValueError(f"{proc}: unknown output types {bad}; use {sorted(TYPES)}")
+        for key in ("input", "output"):
+            if bad := {v for v in (p.get(key) or {}).values() if v not in TYPES}:
+                raise ValueError(f"{proc}: unknown {key} types {bad}; use {sorted(TYPES)}")
 
         tools = str(meta.get("allowed-tools", "")).split()
         docs = {k: str(v) for k, v in (p.get("tools") or {}).items()}
@@ -150,6 +155,8 @@ class Spec:
             status=p.get("status", "active"),
             trigger=p.get("trigger", {}),
             tools=tools, tool_docs=docs, writes=p.get("writes", []),
+            input=p.get("input") or {},
+            input_model=create_model(f"{name}_in", **{k: (TYPES[v], ...) for k, v in (p.get("input") or {}).items()}),
             output=p["output"],
             output_model=create_model(f"{name}_out", **{k: (TYPES[v], ...) for k, v in p["output"].items()}),
             ensures=p.get("ensures", []),
@@ -162,6 +169,11 @@ class Spec:
             steps=[Step(i + 1, t, "[judgment]" in t, sha(header, *raw[: i + 1])) for i, t in enumerate(raw)],
             cases=parse_cases(cases_md.read_text()) if cases_md.exists() else [],
         )
+
+    def input_schema(self) -> dict:
+        """JSON schema of `input`, shown to a model when another skill calls this one."""
+        return {"type": "object", "properties": {k: {"type": JSON_TYPES[v]} for k, v in self.input.items()},
+                "required": list(self.input)}
 
     def matches(self, event: str, payload: dict) -> bool:
         # The key is `event`, not `on`: YAML 1.1 reads `on` as the boolean true.
@@ -192,7 +204,7 @@ def parse_steps(text: str) -> list[str]:
 
 def named_tools(text: str) -> set[str]:
     """Dotted names in `backticks` are tools, except references into `state.`."""
-    return {t for t in re.findall(r"`([a-zA-Z_]\w*\.[\w.]+)`", text) if not t.startswith("state.")}
+    return {t for t in re.findall(r"`([a-zA-Z_]\w*\.[\w.-]+)`", text) if not t.startswith("state.")}
 
 
 # ─────────────────────────── contracts ──────────────────────────
@@ -276,7 +288,25 @@ def check(spec: Spec) -> list[str]:
     if spec.hosts and "http.request" not in spec.tools:
         problems.append("`hosts` is set but `http.request` is not in `allowed-tools`")
 
-    known = set(spec.output) | {k for c in spec.cases for k in c.input}
+    reachable = set(spec.tools)                 # tools this skill or any skill it calls may use
+    pending, seen = [spec], {spec.name}
+    while pending:
+        for t in pending.pop().tools:
+            if not t.startswith("skills."):
+                continue
+            try:
+                c = Spec.load(spec.dir.parent / t.removeprefix("skills."))
+            except ValueError as err:
+                problems.append(f"`{t}`: {err}")
+                continue
+            if not c.input:
+                problems.append(f"`{t}` declares no `input` in its process.yaml, so it can't be called")
+            reachable |= set(c.tools)
+            if c.name not in seen:
+                seen.add(c.name)
+                pending.append(c)
+
+    known = set(spec.input) | set(spec.output) | {k for c in spec.cases for k in c.input}
     for e in spec.ensures:
         try:
             names = contract_names(e)
@@ -288,7 +318,7 @@ def check(spec: Spec) -> list[str]:
 
     if not spec.cases:
         problems.append("no cases in cases.md — nothing proves this process works")
-    host_reads = set(spec.tools) - PRIMITIVES - set(spec.writes)
+    host_reads = {t for t in spec.tools if not t.startswith("skills.")} - PRIMITIVES - set(spec.writes)
     for c in spec.cases:
         where = f"case '{c.title}'"
         for t in c.tools:
@@ -314,8 +344,9 @@ def check(spec: Spec) -> list[str]:
                 problems.append(f"{where}: expects `{k}`, which is not an output field")
         for w in c.expect.writes or []:
             for t in w:
-                if t not in spec.tools:
-                    problems.append(f"{where}: expects a write to `{t}`, which is not in `allowed-tools`")
+                if t not in reachable:
+                    problems.append(f"{where}: expects a write to `{t}`, which neither this skill nor any "
+                                    f"skill it calls may use")
         for v in c.expect.violations or []:
             if v not in spec.ensures:
                 problems.append(f"{where}: expects violation `{v}`, which is not in `ensures`")

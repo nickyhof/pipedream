@@ -1,0 +1,9 @@
+# What makes ledger-append a runnable, callable, provable process.
+input: { ledger: str, fields: list }
+output: { written: str }
+ensures:
+  - ledger in ['ap', 'ar']
+  - written != ''
+files:
+  write: [/ledger/]
+jit_after: 3

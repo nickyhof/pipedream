@@ -13,8 +13,16 @@ from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SKILL = ROOT / ".claude" / "skills" / "invoice-triage"
-LEDGER = "/ledger/ap.csv"
+SKILLS = ROOT / ".claude" / "skills"
+SKILL = SKILLS / "invoice-triage"
+LEDGER_SKILL = SKILLS / "ledger-append"
+
+
+def csv_line(fields):
+    cells = []
+    for f in map(str, fields):
+        cells.append('"' + f.replace('"', '""') + '"' if ("," in f or '"' in f) else f)
+    return ",".join(cells) + "\n"
 
 
 def fields(text):
@@ -38,25 +46,38 @@ ROBUST_STEP1 = '''def step(ctx, tool):
 
 NAIVE_STEP1 = ROBUST_STEP1.replace('f["total"].replace("$", "").replace(",", "")', 'f["total"]')
 
-STEP3 = f'''def step(ctx, tool):
-    line = ctx["vendor"] + "," + ctx["amount"] + "," + ctx["due"] + "\\n"
-    tool("files.write", {{"path": {LEDGER!r}, "text": line, "append": True}})
-    return {{"set": {{"status": "booked"}}, "state": {{}}, "halt": False}}'''
+STEP3 = '''def step(ctx, tool):
+    tool("skills.ledger-append", {"ledger": "ap", "fields": [ctx["vendor"], ctx["amount"], ctx["due"]]})
+    return {"set": {"status": "booked"}, "state": {}, "halt": False}'''
+
+LEDGER_STEP = '''def step(ctx, tool):
+    cells = []
+    for f in ctx["fields"]:
+        f = str(f)
+        cells.append('"' + f.replace('"', '""') + '"' if ("," in f or '"' in f) else f)
+    line = ",".join(cells) + "\\n"
+    tool("files.write", {"path": "/ledger/" + ctx["ledger"] + ".csv", "text": line, "append": True})
+    return {"set": {"written": line}, "state": {}, "halt": False}'''
 
 BAD_STEP3 = STEP3.replace('"booked"', '"paid"')                 # right shape, breaks a contract
+WRONG_LEDGER_STEP3 = STEP3.replace('"ledger": "ap"', '"ledger": "ar"')   # calls the skill differently
 WRONG_VENDOR_STEP1 = ROBUST_STEP1.replace('"vendor": f["vendor"]', '"vendor": "Globex"')
-OVERWRITE_STEP3 = STEP3.replace('"append": True', '"append": False')   # same result, different write
+OVERWRITE_LEDGER_STEP = LEDGER_STEP.replace('"append": True', '"append": False')   # same result, different write
 
 
 class InvoiceLLM:
-    def __init__(self, step1_code=ROBUST_STEP1, step3_code=STEP3):
-        self.codes = {1: step1_code, 3: step3_code}
+    """Plays the model for invoice-triage and the ledger-append skill it calls."""
+
+    def __init__(self, step1_code=ROBUST_STEP1, step3_code=STEP3, ledger_code=LEDGER_STEP):
+        self.codes = {("invoice-triage", 1): step1_code, ("invoice-triage", 3): step3_code,
+                      ("ledger-append", 1): ledger_code}
         self.calls = 0
         self.prompts = []
 
     def agent_turn(self, system, messages, tools):
         self.prompts.append(json.dumps([system, messages, tools]))
         first = messages[0]["content"]
+        process = re.search(r"# Process: (\S+)", first).group(1)
         n = int(re.search(r"CURRENT STEP (\d+)", first).group(1))
         ctx = json.loads(first.split("# Context\n", 1)[1])
         results = [json.loads(m["content"][0]["content"]) for m in messages[1:]
@@ -64,6 +85,12 @@ class InvoiceLLM:
         done = lambda **a: {"tool": "done", "args": a, "id": "d", "tokens": 150}
         call = lambda name, args, tokens: {"tool": name, "args": args, "id": name, "tokens": tokens}
 
+        if process == "ledger-append":
+            line = csv_line(ctx["fields"])
+            if not results:
+                return call("files.write", {"path": f"/ledger/{ctx['ledger']}.csv", "text": line,
+                                            "append": True}, 120)
+            return done(set={"written": line})
         if n == 1:
             if not results:
                 return call("files.read", {"path": ctx["attachment"]}, 300)
@@ -82,16 +109,22 @@ class InvoiceLLM:
             return done(set={"vendor": match, "match_reason": ["same company", "suffix variant",
                                                               "known vendor"][self.calls % 3]})
         if n == 3:
+            if not results and "skills.ledger-append" not in {t["name"] for t in tools}:
+                return call("files.write", {"path": "/ledger/ap.csv", "append": True,      # promoted drafts
+                                            "text": csv_line([ctx["vendor"], ctx["amount"], ctx["due"]])}, 200)
             if not results:
-                line = f"{ctx['vendor']},{ctx['amount']},{ctx['due']}\n"
-                return call("files.write", {"path": LEDGER, "text": line, "append": True}, 200)
+                return call("skills.ledger-append",
+                            {"ledger": "ap", "fields": [ctx["vendor"], ctx["amount"], ctx["due"]]}, 200)
+            if "error" in results[0]:
+                return {"text": "the ledger skill failed", "tokens": 10}
             return done(set={"status": "booked"})
         raise AssertionError(f"unexpected step {n}")
 
     def complete(self, system, prompt):
         self.prompts.append(json.dumps([system, prompt]))
+        process = re.search(r"# Process: (\S+)", prompt).group(1)
         n = int(re.search(r"STEP (\d+):", prompt).group(1))
-        return self.codes.get(n, "raise ValueError('not compilable')")
+        return self.codes.get((process, n), "raise ValueError('not compilable')")
 
 
 # ─────────────────── a test-only skill that uses http ───────────────────

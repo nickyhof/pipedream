@@ -8,7 +8,7 @@ from pipedream.process import Spec, check, check_contracts, contract_names
 
 def copy_skill(tmp_path, edit=None, name="invoice-triage"):
     d = tmp_path / name
-    shutil.copytree(SKILL, d, ignore=shutil.ignore_patterns("recordings"))
+    shutil.copytree(SKILL.parent, tmp_path, ignore=shutil.ignore_patterns("recordings"), dirs_exist_ok=True)
     for file, old, new in edit or []:
         p = d / file
         assert old in p.read_text(), (file, old)
@@ -19,10 +19,10 @@ def copy_skill(tmp_path, edit=None, name="invoice-triage"):
 def test_example_skill_loads():
     spec = Spec.load(SKILL)
     assert spec.name == "invoice-triage" and spec.description.startswith("Book an incoming invoice")
-    assert spec.tools == ["files.read", "files.write"]
+    assert spec.tools == ["files.read", "skills.ledger-append"]
     assert [s.judgment for s in spec.steps] == [False, True, False]
     assert spec.hosts == [] and spec.secrets == []
-    assert spec.files_read == ["/inbox/"] and spec.files_write == ["/ledger/"]
+    assert spec.files_read == ["/inbox/"] and spec.files_write == []        # it can't write files itself
     assert len(spec.cases) == 4 and spec.cases[3].expect.violations == ["amount > 0"]
     assert check(spec) == []
 
@@ -71,15 +71,15 @@ def test_contracts():
 
 def test_check_finds_problems(tmp_path):
     d = copy_skill(tmp_path, [
-        ("SKILL.md", "allowed-tools: files.read files.write", "allowed-tools: files.read"),
+        ("SKILL.md", "allowed-tools: files.read skills.ledger-append", "allowed-tools: files.read"),
         ("SKILL.md", "`references/vendors.md`", "`references/suppliers.md`"),
-        ("SKILL.md", "Set `status`\n   to \"booked\".", "Tag it ${OTHER_TOKEN}. Set `status`\n   to \"booked\"."),
+        ("SKILL.md", "Set `status` to \"booked\".", "Tag it ${OTHER_TOKEN}. Set `status` to \"booked\"."),
         ("process.yaml", "files:", "hosts: [example.com]\nfiles:"),
         ("process.yaml", "- amount > 0", "- amount > 0\n  - len(amount) > 1"),
         ("cases.md", "/inbox/a.txt: ", "/secrets/a.txt: "),
     ])
     problems = "\n".join(check(Spec.load(d)))
-    for fragment in ["step 3 uses `files.write`, which is not in `allowed-tools`",
+    for fragment in ["step 3 uses `skills.ledger-append`, which is not in `allowed-tools`",
                      "step 2 reads `references/suppliers.md`, which is not in the skill folder",
                      "step 3 uses ${OTHER_TOKEN}, which is not in `secrets`",
                      "`hosts` is set but `http.request` is not in `allowed-tools`",

@@ -15,8 +15,9 @@ class Env:
         self.llm = llm or InvoiceLLM()
         self.runtime = Runtime(self.llm, root=tmp_path)
         spec = Spec.load(SKILL)
-        spec.jit_after = jit_after
         self.spec = self.runtime.register(spec)
+        for s in self.runtime.specs:                 # invoice-triage and the ledger skill it calls
+            s.jit_after = jit_after
         self.store = self.runtime.stores[spec.name]
 
     def fire(self, vendor="Globex", total="480.00", due="2027-01-10"):
@@ -44,7 +45,7 @@ def test_interpret_then_compile_cuts_tokens_to_judgment(tmp_path):
     warm = env.fire("ACME Inc.", "75.00")
     assert cold.steps == "I J I" and warm.steps == "C J C"
     assert warm.output["vendor"] == "Acme Corp"
-    assert warm.tokens == 250 and cold.tokens == 1050      # only the judgment step costs tokens
+    assert warm.tokens == 250 and cold.tokens == 1320      # warm: judgment only; cold includes the called skill
     assert not env.compiled(2)
     assert len(env.sheet) == 3
 

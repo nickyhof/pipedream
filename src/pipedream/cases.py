@@ -74,6 +74,7 @@ class Report:
     spec: Spec
     cases: list[CaseResult]
     compiled_steps: list[int]
+    callees: dict[str, list[int]] = field(default_factory=dict)   # called skill → its compiled steps
 
     @property
     def ok(self) -> bool:
@@ -89,6 +90,8 @@ class Report:
         if not_compiled:
             head.append(f"not compiled {fmt(not_compiled)}")
         lines = [f"{s.name} — " + " · ".join(head)]
+        for name, steps in self.callees.items():
+            lines.append(f"  calls {name} — compiled steps {fmt(steps)}")
         width = max((len(c.title) for c in self.cases), default=0)
         iw = max((len(c.interpreted.steps) for c in self.cases), default=0) + 2
         for c in self.cases:
@@ -98,7 +101,7 @@ class Report:
             lines += [f"      {f}" for f in c.failures]
         t1 = sum(c.interpreted.tokens for c in self.cases)
         t2 = sum(c.compiled.tokens for c in self.cases if c.compiled)
-        if self.compiled_steps and t1:
+        if (self.compiled_steps or any(self.callees.values())) and t1:
             lines.append(f"  tokens: interpreted {t1:,} · compiled {t2:,} ({(t2 - t1) / t1:+.0%})")
         return "\n".join(lines)
 
@@ -112,13 +115,6 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
     writes: list[dict] = []
     case = lambda: current["case"]
     capture = lambda name: (lambda **args: writes.append({name: norm(args)}))
-
-    def files_read(path: str) -> dict:
-        if path.startswith("/"):
-            if path not in case().files:
-                raise LookupError(f"this case has no file fixture for `{path}`")
-            return {"path": path, "text": case().files[path]}
-        return {"path": path, "text": check_path(spec, path, write=False).read_text()}
 
     def http_request(**args) -> Any:
         if http_is_write(args):
@@ -135,45 +131,57 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
             return case().tools[name]
         return fn
 
-    d = docs(spec)
-    primitives = [
-        Tool("files.read", files_read, d["files.read"][1], d["files.read"][0],
-             check=lambda a: check_path(spec, a.get("path", ""), write=False) if not
-             str(a.get("path", "")).startswith("/") else _check_repo_read(spec, a)),
-        Tool("files.write", capture("files.write"), d["files.write"][1], d["files.write"][0], effect=True,
-             check=lambda a: check_path(spec, a.get("path", ""), write=True)),
-        Tool("http.request", http_request, d["http.request"][1], d["http.request"][0], effect=http_is_write,
-             check=lambda a: check_http(spec, a)),
-    ]
+    def primitives(s: Spec) -> list[Tool]:
+        """Fixture-backed primitives bound to skill `s`'s own policy. Called skills
+        share the current case's fixtures and the captured writes."""
+        def files_read(path: str) -> dict:
+            if path.startswith("/"):
+                if path not in case().files:
+                    raise LookupError(f"this case has no file fixture for `{path}`")
+                return {"path": path, "text": case().files[path]}
+            return {"path": path, "text": check_path(s, path, write=False).read_text()}
+
+        d = docs(s)
+        return [
+            Tool("files.read", files_read, d["files.read"][1], d["files.read"][0],
+                 check=lambda a: check_path(s, a.get("path", ""), write=False) if not
+                 str(a.get("path", "")).startswith("/") else _check_repo_read(s, a)),
+            Tool("files.write", capture("files.write"), d["files.write"][1], d["files.write"][0], effect=True,
+                 check=lambda a: check_path(s, a.get("path", ""), write=True)),
+            Tool("http.request", http_request, d["http.request"][1], d["http.request"][0], effect=http_is_write,
+                 check=lambda a: check_http(s, a)),
+        ]
+
     extra = [Tool(t, capture(t) if t in spec.writes else host_read(t),
                   description=spec.tool_docs.get(t, ""), effect=t in spec.writes)
-             for t in spec.tools if t not in PRIMITIVES]
-    runtime = Runtime(llm, extra, auto_compile=False)
-    runtime.register(spec, allow_draft=True, primitives=primitives)
+             for t in spec.tools if t not in PRIMITIVES and not t.startswith("skills.")]
+    runtime = Runtime(llm, extra, auto_compile=False, primitives_for=primitives)
+    runtime.register(spec, allow_draft=True)
     store = runtime.stores[spec.name]
 
     def run_pass() -> list[tuple[RunResult, list[dict]]]:
         out = []
-        for case in spec.cases:
-            current["case"] = case
+        for c in spec.cases:
+            current["case"] = c
             writes.clear()
-            store.reset_state(case.state)
-            out.append((runtime.run(spec, case.input), list(writes)))
+            store.reset_state(c.state)
+            out.append((runtime.run(spec, c.input), list(writes)))
         return out
 
     first = run_pass()
     compiled = runtime.compile_steps(spec)
-    second = run_pass() if compiled else [None] * len(spec.cases)
+    callees = {s.name: runtime.compile_steps(s) for s in runtime.specs if s.name != spec.name}
+    second = run_pass() if compiled or any(callees.values()) else [None] * len(spec.cases)
 
     results = []
-    for case, (r1, w1), run2 in zip(spec.cases, first, second):
-        fails = [f"interpreted: {m}" for m in expectations(case, r1, w1)]
+    for c, (r1, w1), run2 in zip(spec.cases, first, second):
+        fails = [f"interpreted: {m}" for m in expectations(c, r1, w1)]
         r2 = None
         if run2:
             r2, w2 = run2
-            fails += [f"compiled: {m}" for m in expectations(case, r2, w2)]
-        results.append(CaseResult(case.title, r1, r2, fails))
-    return Report(spec, results, compiled)
+            fails += [f"compiled: {m}" for m in expectations(c, r2, w2)]
+        results.append(CaseResult(c.title, r1, r2, fails))
+    return Report(spec, results, compiled, callees)
 
 
 def _check_repo_read(spec: Spec, args: dict) -> None:

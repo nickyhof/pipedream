@@ -1,5 +1,6 @@
 # What makes the invoice-triage skill a runnable, provable process.
 trigger: { event: invoice.received }
+input: { attachment: str, received: date }
 output: { vendor: str, amount: Decimal, due: date, status: str }
 ensures:
   - amount > 0
@@ -7,5 +8,4 @@ ensures:
   - status in ['booked', 'review']
 files:
   read: [/inbox/]
-  write: [/ledger/]
 jit_after: 3

@@ -1,13 +1,14 @@
 ---
 name: invoice-triage
 description: Book an incoming invoice to the accounts-payable ledger if it's from a known vendor, otherwise send it to review. Use when an invoice file arrives in the inbox.
-allowed-tools: files.read files.write
+allowed-tools: files.read skills.ledger-append
 ---
 # Invoice triage
 
-Books invoices from known vendors to the accounts-payable ledger
-(`/ledger/ap.csv`) and sends everything else to review. Known vendors are
-listed in [references/vendors.md](references/vendors.md).
+Books invoices from known vendors to the accounts-payable ledger and sends
+everything else to review. Known vendors are listed in
+[references/vendors.md](references/vendors.md). Writing the ledger is done by
+the `ledger-append` skill, so this skill can't write any files itself.
 
 ## Steps
 
@@ -20,6 +21,5 @@ listed in [references/vendors.md](references/vendors.md).
    `vendor` against it, treating spelling and suffix variants as the same
    company ("ACME Inc." is "Acme Corp"). If it matches, set `vendor` to the
    name exactly as listed. If not, set `status` to "review" and stop. [judgment]
-3. Append one line `vendor,amount,due` followed by a newline to
-   `/ledger/ap.csv` with `files.write`, with `append` set to true. Set `status`
-   to "booked".
+3. Record the invoice with `skills.ledger-append`, passing `ledger` "ap" and
+   `fields` [vendor, amount, due]. Set `status` to "booked".
