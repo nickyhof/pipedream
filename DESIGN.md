@@ -133,6 +133,17 @@ queued. After `jit_after` such runs (in production) or after pass 1 (in
 
 At run time, compiled output must also have a shape seen while interpreting.
 
+**Committed scripts.** Compiled code can live in git instead of only in the
+store. `pipedream compile` writes `scripts/step_<n>.py` for each step it
+compiled, only if every case passed with it, stamped with the step's hash and
+the output shapes seen while interpreting. At registration the runtime installs
+each script whose hash matches the step as written now; a stale script is
+ignored, so the step is interpreted, never run with code compiled from older
+prose. `pipedream test` proves these committed scripts in pass 2, and a script
+that gets evicted fails the test. With `jit: reviewed`, production never
+compiles anything itself: code reaches production only through a reviewed merge.
+Hand edits are allowed (it's code in a PR), and the cases still have to pass.
+
 ## Blame
 
 When a run that used compiled steps fails its contracts, the runtime does a
@@ -175,7 +186,10 @@ Guaranteed, and tested:
 - Compiled code reproduced every recorded run of its step — result and writes —
   before it was installed.
 - Compiled runs agree with fully interpreted runs (property-tested).
-- Editing a step recompiles exactly that step and the ones after it.
+- Editing a step recompiles exactly that step and the ones after it, and makes
+  exactly their committed scripts stale.
+- In `jit: reviewed` mode, the only compiled code that runs is committed scripts
+  whose step hash matches, and `pipedream test` has proven them against every case.
 - With replay, the compiled step that broke a run is the one evicted.
 
 Not guaranteed:
@@ -208,7 +222,5 @@ lists what a person must confirm. Drafts can be tested but not registered.
   `http.request` and a reference (the API's docs), with HTTP fixtures in its
   cases. Services that use OAuth need a way to mint short-lived tokens first,
   likely a small `oauth.token` primitive.
-- **Compiled steps as reviewed files**: write compiled code to `scripts/` in a
-  PR, stamped with the step hash, so git is the JIT cache.
 - **Production failures become draft cases**, using the recorded reads.
 - **Sandboxed execution** for compiled steps.

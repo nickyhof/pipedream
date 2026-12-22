@@ -1,8 +1,8 @@
-"""Run a process's `## Cases` and prove two things about every case:
+"""Run a skill's cases and prove two things about every case:
 
   1. Interpreted: the model, following the markdown, produces what the case expects.
-  2. Compiled:    after every stable step is compiled from pass 1's traces, the
-                  compiled run still produces what the case expects.
+  2. Compiled:    with compiled steps (committed scripts where they exist, otherwise
+                  code compiled from pass 1's traces), it still does.
 
 Nothing real is touched. Repo files (`/…`) and GET requests come from the
 case's fixtures; the skill's own files (references/…) are read for real, since
@@ -75,23 +75,29 @@ class Report:
     cases: list[CaseResult]
     compiled_steps: list[int]
     callees: dict[str, list[int]] = field(default_factory=dict)   # called skill → its compiled steps
+    scripts: dict[str, list[int]] = field(default_factory=dict)   # skill → steps run from committed scripts
+    new_code: dict[str, dict[int, tuple[str, list]]] = field(default_factory=dict)   # compiled in this run
+    failures: list[str] = field(default_factory=list)              # not tied to one case
 
     @property
     def ok(self) -> bool:
-        return bool(self.cases) and all(c.ok for c in self.cases)
+        return bool(self.cases) and all(c.ok for c in self.cases) and not self.failures
 
     def render(self) -> str:
         s = self.spec
         judgment = [st.index for st in s.steps if st.judgment]
         not_compiled = [st.index for st in s.steps if not st.judgment and st.index not in self.compiled_steps]
+        mine = self.scripts.get(s.name, [])
         head = [f"{len(self.cases)} case(s)",
-                f"compiled steps {fmt(self.compiled_steps)}",
+                f"compiled steps {fmt(self.compiled_steps)}" + (f" (scripts: {fmt(mine)})" if mine else ""),
                 f"judgment {fmt(judgment)}"]
         if not_compiled:
             head.append(f"not compiled {fmt(not_compiled)}")
         lines = [f"{s.name} — " + " · ".join(head)]
         for name, steps in self.callees.items():
-            lines.append(f"  calls {name} — compiled steps {fmt(steps)}")
+            theirs = self.scripts.get(name, [])
+            lines.append(f"  calls {name} — compiled steps {fmt(steps)}"
+                         + (f" (scripts: {fmt(theirs)})" if theirs else ""))
         width = max((len(c.title) for c in self.cases), default=0)
         iw = max((len(c.interpreted.steps) for c in self.cases), default=0) + 2
         for c in self.cases:
@@ -103,6 +109,7 @@ class Report:
         t2 = sum(c.compiled.tokens for c in self.cases if c.compiled)
         if (self.compiled_steps or any(self.callees.values())) and t1:
             lines.append(f"  tokens: interpreted {t1:,} · compiled {t2:,} ({(t2 - t1) / t1:+.0%})")
+        lines += [f"  ✗ {f}" for f in self.failures]
         return "\n".join(lines)
 
 
@@ -168,10 +175,33 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
             out.append((runtime.run(spec, c.input), list(writes)))
         return out
 
+    runtime.use_compiled = False                 # pass 1: the model interprets everything
     first = run_pass()
-    compiled = runtime.compile_steps(spec)
-    callees = {s.name: runtime.compile_steps(s) for s in runtime.specs if s.name != spec.name}
-    second = run_pass() if compiled or any(callees.values()) else [None] * len(spec.cases)
+    runtime.use_compiled = True
+
+    # Compile what has no committed script; committed scripts are what gets proven.
+    scripts = {s.name: sorted(runtime.scripts.get(s.name, {})) for s in runtime.specs}
+    new_code: dict[str, dict[int, tuple[str, list]]] = {}
+    for s in runtime.specs:
+        st = runtime.stores[s.name]
+        for step in s.steps:
+            if step.index not in scripts[s.name] and runtime.compile_step(s, step):
+                row = st.row(step.hash)
+                new_code.setdefault(s.name, {})[step.index] = (row["code"], row["shapes"])
+    has_code = {s.name: [st.index for st in s.steps if runtime.stores[s.name].row(st.hash)["code"]]
+                for s in runtime.specs}
+    compiled, callees = has_code[spec.name], {n: v for n, v in has_code.items() if n != spec.name}
+    second = run_pass() if any(has_code.values()) else [None] * len(spec.cases)
+
+    failures = []
+    for s in runtime.specs:
+        for index in scripts[s.name]:
+            if not runtime.stores[s.name].row(s.steps[index - 1].hash)["code"]:
+                failures.append(f"{s.name}: committed scripts/step_{index}.py was evicted in the compiled pass "
+                                f"(it crashed or broke a contract) — fix or delete it, then `pipedream compile`")
+        for index in list(new_code.get(s.name, {})):
+            if not runtime.stores[s.name].row(s.steps[index - 1].hash)["code"]:
+                del new_code[s.name][index]      # compiled, then evicted: never worth writing
 
     results = []
     for c, (r1, w1), run2 in zip(spec.cases, first, second):
@@ -181,7 +211,7 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
             r2, w2 = run2
             fails += [f"compiled: {m}" for m in expectations(c, r2, w2)]
         results.append(CaseResult(c.title, r1, r2, fails))
-    return Report(spec, results, compiled, callees)
+    return Report(spec, results, compiled, callees, {n: v for n, v in scripts.items() if v}, new_code, failures)
 
 
 def _check_repo_read(spec: Spec, args: dict) -> None:

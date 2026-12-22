@@ -187,6 +187,13 @@ class Store:
         return [(json.loads(e), json.loads(r), json.loads(rd), json.loads(w)) for e, r, rd, w in
                 self.db.execute("SELECT entry, result, reads, writes FROM traces WHERE hash=?", (h,))]
 
+    def install(self, h: str, code: str, shapes: list[str]) -> None:
+        """Install reviewed code (a committed script) for a step, keeping its history."""
+        with self.db:
+            self.db.execute("INSERT INTO steps (hash, code, wins, shapes) VALUES (?, ?, 0, ?) "
+                            "ON CONFLICT(hash) DO UPDATE SET code = ?, shapes = ?",
+                            (h, code, json.dumps(shapes), code, json.dumps(shapes)))
+
     def set_code(self, h: str, code: str | None) -> None:
         with self.db:
             self.db.execute("UPDATE steps SET code=? WHERE hash=?", (code, h))
@@ -409,6 +416,8 @@ class Runtime:
         self.root, self.env, self.transport = Path(root), env, transport
         self.auto_compile = auto_compile      # False: collect traces, compile via compile_steps()
         self.primitives_for = primitives_for  # override how primitives are built (cases use fixtures)
+        self.use_compiled = True              # False: interpret every step (the first pass of a test)
+        self.scripts: dict[str, dict[int, Any]] = {}   # skill → committed scripts installed at register
         self.specs: list[Spec] = []
         self.stores: dict[str, Store] = {}
         self.toolsets: dict[str, dict[str, Tool]] = {}
@@ -439,7 +448,21 @@ class Runtime:
         self.specs.append(spec)
         self.toolsets[spec.name] = toolset
         self.stores[spec.name] = store or Store(spec.state_path)
+        self.install_scripts(spec)
         return spec
+
+    def install_scripts(self, spec: Spec) -> dict[int, Any]:
+        """Install every committed script whose step-hash matches the step as written now."""
+        from .scripts import fresh_scripts
+        found = fresh_scripts(spec)
+        for index, script in found.items():
+            try:
+                validate_compiled(script.code)
+            except (ValueError, SyntaxError):
+                continue
+            self.stores[spec.name].install(spec.steps[index - 1].hash, script.code, script.shapes)
+        self.scripts[spec.name] = found
+        return found
 
     def dispatch(self, event: str, payload: dict) -> list[RunResult]:
         return [self.run(s, payload) for s in self.specs if s.matches(event, payload)]
@@ -468,7 +491,7 @@ class Runtime:
         """Execute, with blame if compiled steps broke a contract. Returns the attempt
         to commit (None if the run failed) and the result. Commits nothing."""
         store = self.stores[spec.name]
-        att = self._execute(spec, store, inp)
+        att = self._execute(spec, store, inp, use_compiled=self.use_compiled)
         evicted = [t.index for t in att.trace if t.mode == "I*"]
 
         if att.ok:
@@ -560,7 +583,8 @@ class Runtime:
             if t.mode in ("I", "I*", "R") and not step.judgment:
                 writes = norm([[n, a] for n, a, _ in t.effects])
                 wins = store.record_win(t.hash, t.entry, t.result, t.reads, writes)
-                if self.auto_compile and wins >= spec.jit_after and not store.row(t.hash)["code"]:
+                if (self.auto_compile and spec.jit == "runtime" and wins >= spec.jit_after
+                        and not store.row(t.hash)["code"]):
                     self.compile_step(spec, step)
 
     def compile_step(self, spec: Spec, step: Step) -> bool:

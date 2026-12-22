@@ -72,6 +72,7 @@ class InvoiceLLM:
         self.codes = {("invoice-triage", 1): step1_code, ("invoice-triage", 3): step3_code,
                       ("ledger-append", 1): ledger_code}
         self.calls = 0
+        self.compile_calls = 0
         self.prompts = []
 
     def agent_turn(self, system, messages, tools):
@@ -122,6 +123,7 @@ class InvoiceLLM:
 
     def complete(self, system, prompt):
         self.prompts.append(json.dumps([system, prompt]))
+        self.compile_calls += 1
         process = re.search(r"# Process: (\S+)", prompt).group(1)
         n = int(re.search(r"STEP (\d+):", prompt).group(1))
         return self.codes.get((process, n), "raise ValueError('not compilable')")

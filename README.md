@@ -19,6 +19,7 @@ production.
   process.yaml     input, output, contracts, hosts, files, secrets
   cases.md         what "right" means, one YAML block per case
   references/      context the steps read (here: the vendor list)
+  scripts/         compiled steps, written by `pipedream compile`, reviewed in PRs
   recordings/      recorded model responses; CI replays them
 .claude/skills/ledger-append/
   …                a skill invoice-triage calls to write the ledger
@@ -34,6 +35,7 @@ pipedream test                  # replay recorded runs (offline, no API key)
 
 export ANTHROPIC_API_KEY=sk-ant-...
 pipedream test --live           # run against Claude, record, then commit recordings/
+pipedream compile               # write compiled steps to scripts/ once every case passes
 ```
 
 Both commands default to `.claude/skills`. Output (here from the scripted model
@@ -89,7 +91,8 @@ allowed-tools: files.read skills.ledger-append
 | `files.read` / `files.write` | Repo folders (from `/`) the primitives may read or write. The skill's own folder is always readable. |
 | `secrets` | Environment variables steps may use as `${NAME}`. |
 | `trigger` | `event` (and optional `filter` key) for `Runtime.dispatch`. Write `event`, not `on`: YAML reads `on` as `true`. |
-| `jit_after` | Successful runs before a step compiles in production. Default 3. |
+| `jit` | `runtime` (default): production compiles steps itself after `jit_after` successful runs. `reviewed`: only committed `scripts/` ever run. |
+| `jit_after` | Successful runs before a step compiles in production, in `runtime` mode. Default 3. |
 | `status` | `draft` skills can be tested but not run in production. |
 
 **`cases.md`** holds `### title` headings, each followed by a YAML block:
@@ -144,6 +147,33 @@ itself; only ledger-append can, and only under `/ledger/`.
 - `pipedream test` on the caller compiles the called skill's steps too, and the
   caller's cases check the writes it makes.
 
+## Compiled steps in git
+
+`pipedream compile` runs a skill's cases exactly like `pipedream test`, and if
+every case passes, writes each newly compiled step to `scripts/step_<n>.py`:
+
+```python
+# pipedream: compiled step 3 of invoice-triage — edit SKILL.md, not this file
+# step-hash: 9c41e0…
+# shapes: [...]
+# step: Record the invoice with `skills.ledger-append`, passing `ledger` "ap" and …
+# Verified: reproduces every recorded run of this step, and every case passed with it.
+def step(ctx, tool):
+    tool("skills.ledger-append", {"ledger": "ap", "fields": [ctx["vendor"], ctx["amount"], ctx["due"]]})
+    return {"set": {"status": "booked"}, "state": {}, "halt": False}
+```
+
+Commit the scripts and they go through review like any code. Then:
+
+- The runtime installs a script only while its `step-hash` matches the step as
+  written. Edit the step and its script is ignored (the step is interpreted)
+  until you run `pipedream compile` again; `pipedream check` lists stale scripts.
+- `pipedream test` proves the **committed** scripts: pass 2 runs them instead of
+  compiling fresh code, and a committed script that crashes or breaks a contract
+  fails the test.
+- With `jit: reviewed`, production never compiles anything itself. The only code
+  that ever runs is code someone reviewed and merged.
+
 ## How the proof works
 
 1. **`pipedream check`** reads the skill without running it: Agent Skills rules
@@ -151,9 +181,10 @@ itself; only ledger-append can, and only under `/ledger/`.
    `allowed-tools`, secrets are declared, referenced files exist, contracts parse,
    and case fixtures and expectations fit the declared permissions and outputs.
 2. **`pipedream test`, pass 1.** The model interprets every step of every case.
-3. **Compile.** Each non-judgment step is compiled from pass 1's successful runs.
-   The code is installed only if, given the same tool reads, it reproduces every
-   recorded run: the same result *and* the same writes.
+3. **Compile.** Committed scripts that are still fresh are used as they are.
+   Every other non-judgment step is compiled from pass 1's successful runs, and
+   installed only if, given the same tool reads, it reproduces every recorded
+   run: the same result *and* the same writes.
 4. **Pass 2.** Every case runs again with compiled steps and must still pass.
 5. **Recordings.** `--live` saves every model response, keyed by the exact
    prompt. Without `--live` they're replayed offline. If a step, case, reference
@@ -197,9 +228,10 @@ src/pipedream/
   primitives.py        files.read, files.write, http.request; secrets; policy
   runtime.py           interpreter, per-step JIT, blame, held writes, skill calls, state
   cases.py             two-pass case runner
+  scripts.py           compiled steps as committed files: render, parse, freshness
   llm.py               Anthropic backend; record and replay
   promote.py           session → draft skill
-  cli.py               pipedream check | test | promote
+  cli.py               pipedream check | test | compile | promote
 tests/                 harness tests with a scripted model, policy and property tests
 DESIGN.md              why it works this way, what is and isn't guaranteed
 ```

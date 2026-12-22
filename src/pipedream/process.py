@@ -106,6 +106,7 @@ class Spec:
     budget: dict
     state_path: str | None
     jit_after: int
+    jit: str                      # "runtime": compile in production; "reviewed": only committed scripts
     steps: list[Step]
     cases: list[Case] = field(default_factory=list)
 
@@ -139,6 +140,8 @@ class Spec:
             raise ValueError(f"{skill}: `description` is required, at most 1024 chars")
         if "output" not in p:
             raise ValueError(f"{proc}: needs `output`")
+        if p.get("jit", "runtime") not in ("runtime", "reviewed"):
+            raise ValueError(f"{proc}: `jit` must be `runtime` or `reviewed`")
         for key in ("input", "output"):
             if bad := {v for v in (p.get(key) or {}).values() if v not in TYPES}:
                 raise ValueError(f"{proc}: unknown {key} types {bad}; use {sorted(TYPES)}")
@@ -166,6 +169,7 @@ class Spec:
             budget={"tokens": 50_000, "wall": 120, "turns": 8, **p.get("budget", {})},
             state_path=p.get("state"),
             jit_after=p.get("jit_after", 3),
+            jit=p.get("jit", "runtime"),
             steps=[Step(i + 1, t, "[judgment]" in t, sha(header, *raw[: i + 1])) for i, t in enumerate(raw)],
             cases=parse_cases(cases_md.read_text()) if cases_md.exists() else [],
         )
@@ -318,6 +322,8 @@ def check(spec: Spec) -> list[str]:
 
     if not spec.cases:
         problems.append("no cases in cases.md — nothing proves this process works")
+    from .scripts import problems as script_problems
+    problems += script_problems(spec)
     host_reads = {t for t in spec.tools if not t.startswith("skills.")} - PRIMITIVES - set(spec.writes)
     for c in spec.cases:
         where = f"case '{c.title}'"
