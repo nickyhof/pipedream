@@ -2,7 +2,8 @@
 
   files.read     relative paths read the skill's own folder (references/…);
                  paths starting with / read the repo, only under `files.read`
-  files.write    repo paths under `files.write` only; never inside .claude/; held
+  files.write    repo paths under `files.write` only; never inside .claude/; held;
+                 `append: true` adds to the end of the file
   http.request   HTTPS to `hosts` only; GET/HEAD return, other methods are held
 
 Secrets are written as ${NAME}. The model, the prompts, the journal and the
@@ -122,8 +123,10 @@ def docs(spec: Spec) -> dict[str, tuple[str, dict]]:
             {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
         "files.write": (
             f"Write a text file at a repository path (starting with /) under: {spec.files_write or 'none'}. "
+            "Set append to true to add to the end of the file instead of replacing it. "
             "Held until the whole run passes; returns {status: staged}.",
-            {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}},
+            {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"},
+                                              "append": {"type": "boolean"}},
              "required": ["path", "text"]}),
         "http.request": (
             f"Make an HTTPS request to: {', '.join(spec.hosts) or 'no hosts'}. "
@@ -149,10 +152,11 @@ def make_primitives(spec: Spec, root: Path, env: dict[str, str] | None = None,
         real = check_path(spec, path, write=False, root=root)
         return {"path": path, "text": scrub(real.read_text(), env)}
 
-    def write(path: str, text: str) -> dict:
+    def write(path: str, text: str, append: bool = False) -> dict:
         real = check_path(spec, path, write=True, root=root)
         real.parent.mkdir(parents=True, exist_ok=True)
-        real.write_text(text)
+        with real.open("a" if append else "w") as f:
+            f.write(text)
         return {"path": path, "written": len(text)}
 
     def http_check(args: dict) -> None:

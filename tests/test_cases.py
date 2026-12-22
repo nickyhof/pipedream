@@ -3,7 +3,7 @@ import shutil
 
 import pytest
 
-from fakes import NAIVE_STEP1, SKILL, WRONG_VENDOR_STEP1, InvoiceLLM
+from fakes import NAIVE_STEP1, OVERWRITE_STEP3, SKILL, WRONG_VENDOR_STEP1, InvoiceLLM
 from pipedream import cli
 from pipedream.cases import matches, run_cases
 from pipedream.llm import Recording, StaleRecording
@@ -38,7 +38,7 @@ def test_a_wrong_expectation_fails_the_case(tmp_path):
 
 
 def test_a_wrong_write_fails_the_case(tmp_path):
-    d = copy_skill(tmp_path, "values: [[Globex,", "values: [[Initech,")
+    d = copy_skill(tmp_path, 'text: "Globex,480.00', 'text: "Initech,480.00')
     report = run_cases(Spec.load(d), InvoiceLLM())
     assert not report.ok and "writes: expected" in report.cases[0].failures[0]
 
@@ -48,6 +48,13 @@ def test_writes_match_on_listed_fields():
     assert matches([{"http.request": {"method": "POST", "json": {"v": [[1]]}}}], got)
     assert not matches([{"http.request": {"method": "PUT"}}], got)
     assert not matches([], got) and matches([], [])
+
+
+def test_compiled_code_with_a_different_write_is_rejected():
+    """Overwriting the ledger instead of appending returns the same result. It is
+    still rejected: compiled code must reproduce the recorded writes too."""
+    report = run_cases(Spec.load(SKILL), InvoiceLLM(step3_code=OVERWRITE_STEP3))
+    assert report.ok and report.compiled_steps == [1]
 
 
 def test_wrong_compiled_code_is_rejected_before_it_runs():
@@ -74,7 +81,7 @@ def test_recording_replays_offline_and_detects_staleness(tmp_path):
     live.save("fake")
     assert run_cases(Spec.load(SKILL), Recording(rec)).ok             # no model at all
 
-    d = copy_skill(tmp_path, "Set `status` to \"booked\".", "Then set `status` to \"booked\".", "SKILL.md")
+    d = copy_skill(tmp_path, "Set `status`\n   to \"booked\".", "Then set `status`\n   to \"booked\".", "SKILL.md")
     with pytest.raises(StaleRecording):
         run_cases(Spec.load(d), Recording(rec))
 
@@ -93,8 +100,7 @@ def test_cli_check_and_test(tmp_path, capsys):
     assert "✓ Name variant matches the listed vendor" in capsys.readouterr().out
 
     (d / "cases.md").write_text((d / "cases.md").read_text().replace(
-        "status: booked }\n  writes:\n    - http.request:\n        method: POST",
-        "status: review }\n  writes:\n    - http.request:\n        method: POST"))
+        'due: "2027-01-10", status: booked }', 'due: "2027-01-10", status: review }'))
     assert cli.main(["test", skills]) == 1
 
 

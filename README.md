@@ -63,17 +63,16 @@ output field names; tag a step `[judgment]` when it needs discretion every time
 ```markdown
 ---
 name: invoice-triage
-description: Book an incoming invoice to the AP sheet if it's from a known vendor, otherwise send it to review.
-allowed-tools: files.read http.request
+description: Book an incoming invoice to the accounts-payable ledger if it's from a known vendor, otherwise send it to review.
+allowed-tools: files.read files.write
 ---
 ## Steps
 
 1. Read the invoice at `attachment` with `files.read`. Set `vendor`, `amount` and `due`.
 2. Read `references/vendors.md` with `files.read` and match `vendor` against it.
    If none matches, set `status` to "review" and stop. [judgment]
-3. Append the row with `http.request`: POST to
-   `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/AP!A:C:append`
-   with the header `Authorization: Bearer ${SHEETS_TOKEN}`. Set `status` to "booked".
+3. Append `vendor,amount,due` and a newline to `/ledger/ap.csv` with `files.write`,
+   with `append` set to true. Set `status` to "booked".
 ```
 
 **`process.yaml`** is what makes the skill runnable:
@@ -107,13 +106,13 @@ Skills touch the world only through three tools built into the runtime:
 | Tool | Reads | Writes |
 | --- | --- | --- |
 | `files.read` | The skill folder (`references/…`), and repo paths under `files.read`. | — |
-| `files.write` | — | Repo paths under `files.write`, never inside `.claude/`. |
+| `files.write` | — | Repo paths under `files.write`, never inside `.claude/`. `append: true` adds to the end. |
 | `http.request` | `GET`/`HEAD` to `hosts`. | Any other method to `hosts`. |
 
 - **Writes are held.** `files.write` and non-GET requests are queued during the
   run and only made if the whole run passes its schema and contracts. A
   rejected run changes nothing.
-- **Secrets never reach the model.** Steps write `${SHEETS_TOKEN}`. The model,
+- **Secrets never reach the model.** Steps write `${API_TOKEN}`. The model,
   prompts, stored traces and recordings only ever contain the placeholder; the
   value is substituted when the request is actually sent, and scrubbed from
   anything that comes back.

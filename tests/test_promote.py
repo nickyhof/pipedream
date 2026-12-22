@@ -43,8 +43,8 @@ def test_parser_tolerates_noise(tmp_path):
 
 def test_builtin_tools_map_to_primitives():
     assert map_tool("Read", {}) == "files.read" and map_tool("WebFetch", {}) == "http.request"
-    assert map_tool("mcp__sheets__append", {}) is None
-    assert map_tool("mcp__sheets__append", {"mcp__sheets__append": "sheets.append"}) == "sheets.append"
+    assert map_tool("mcp__ledger__append", {}) is None
+    assert map_tool("mcp__ledger__append", {"mcp__ledger__append": "ledger.append"}) == "ledger.append"
 
 
 def test_promoted_draft_is_a_checked_skill(tmp_path):
@@ -52,16 +52,16 @@ def test_promoted_draft_is_a_checked_skill(tmp_path):
     p = promote(s, tmp_path / "skills", FakeDistiller())
     spec = Spec.load(p.dir)
     assert spec.status == "draft" and check(spec) == []
-    assert spec.tools == ["files.read", "http.request"]
-    assert spec.hosts == ["sheets.googleapis.com"] and spec.secrets == ["SHEETS_TOKEN", "SHEET_ID"]
-    assert spec.files_read == ["/inbox/"]
+    assert spec.tools == ["files.read", "files.write"]
+    assert spec.hosts == [] and spec.secrets == []
+    assert spec.files_read == ["/inbox/"] and spec.files_write == ["/ledger/"]
     assert (p.dir / "references" / "vendors.md").read_text() == "- Acme Corp\n- Globex\n"   # line numbers stripped
     (case,) = spec.cases
     assert case.files == {"/inbox/a.txt": "Vendor: Acme Corp\nTotal: 120.50\nDue: 2027-01-15\n"}
     assert case.expect.writes is None                       # the session wrote via MCP: a person adds them
     review = (p.dir / "REVIEW.md").read_text()
-    assert "used `mcp__sheets__append`, which has no equivalent" in review
-    assert "hosts ['sheets.googleapis.com']" in review
+    assert "used `mcp__ledger__append`, which has no equivalent" in review
+    assert "files.write ['/ledger/']" in review
 
 
 def test_promoted_draft_passes_its_own_case(tmp_path):

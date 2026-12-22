@@ -2,21 +2,18 @@ from datetime import date
 
 import pytest
 
-from fakes import BAD_STEP3, NAIVE_STEP1, SKILL, FakeTransport, InvoiceLLM
+from fakes import BAD_STEP3, NAIVE_STEP1, SKILL, InvoiceLLM
 from pipedream.process import Spec
 from pipedream.runtime import DraftSpec, PermissionDenied, Runtime, Tool, ToolGate, validate_compiled
 
-ENV = {"SHEETS_TOKEN": "tok", "SHEET_ID": "sheet"}
-
-
 class Env:
-    """The invoice skill in production mode, against a temporary repo and a fake network."""
+    """The invoice skill in production mode, against a temporary repo."""
 
     def __init__(self, tmp_path, llm=None, jit_after=2):
         self.root, self.n = tmp_path, 0
         (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
-        self.llm, self.net = llm or InvoiceLLM(), FakeTransport()
-        self.runtime = Runtime(self.llm, root=tmp_path, env=ENV, transport=self.net)
+        self.llm = llm or InvoiceLLM()
+        self.runtime = Runtime(self.llm, root=tmp_path)
         spec = Spec.load(SKILL)
         spec.jit_after = jit_after
         self.spec = self.runtime.register(spec)
@@ -30,7 +27,8 @@ class Env:
 
     @property
     def sheet(self):
-        return self.net.rows
+        ledger = self.root / "ledger" / "ap.csv"
+        return [line.split(",") for line in ledger.read_text().splitlines()] if ledger.exists() else []
 
     def compiled(self, n):
         return bool(self.store.row(self.spec.steps[n - 1].hash)["code"])

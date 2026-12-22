@@ -178,8 +178,9 @@ lists what a person must confirm. Drafts can be tested but not registered.
 ## Next
 
 - **Skills calling skills**, with the callee's held writes joining the caller's.
-- **A tool skill** (e.g. `sheets-append`) built only from `http.request` and a
-  reference, with HTTP fixtures in its cases.
+- **A tool skill** built only from `http.request` and a reference (the API's
+  docs), with HTTP fixtures in its cases. Services that use OAuth need a way to
+  mint short-lived tokens first, likely a small `oauth.token` primitive.
 - **Compiled steps as reviewed files**: write compiled code to `scripts/` in a
   PR, stamped with the step hash, so git is the JIT cache.
 - **Production failures become draft cases**, using the recorded reads.

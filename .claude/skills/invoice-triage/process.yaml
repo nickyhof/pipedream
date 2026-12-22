@@ -5,8 +5,7 @@ ensures:
   - amount > 0
   - due >= received
   - status in ['booked', 'review']
-hosts: [sheets.googleapis.com]
 files:
   read: [/inbox/]
-secrets: [SHEETS_TOKEN, SHEET_ID]
+  write: [/ledger/]
 jit_after: 3

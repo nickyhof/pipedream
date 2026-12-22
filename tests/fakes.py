@@ -3,8 +3,9 @@
 `InvoiceLLM` follows .claude/skills/invoice-triage the way a model would: it
 calls the primitives, reads the results and answers `done`. Its judgment step
 words its reason differently on every call, like a real model, so blame and
-replay are exercised for real. The proof of the skill itself comes from a live
-recording, never from this.
+replay are exercised for real. `NotifyLLM` drives a small test-only skill that
+uses http.request and a secret. The proof of a skill itself comes from a live
+recording, never from these.
 """
 import json
 import re
@@ -13,9 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / ".claude" / "skills" / "invoice-triage"
-SHEETS_URL = ("https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/AP!A:C:append"
-              "?valueInputOption=RAW")
-AUTH = {"Authorization": "Bearer ${SHEETS_TOKEN}"}
+LEDGER = "/ledger/ap.csv"
 
 
 def fields(text):
@@ -40,20 +39,20 @@ ROBUST_STEP1 = '''def step(ctx, tool):
 NAIVE_STEP1 = ROBUST_STEP1.replace('f["total"].replace("$", "").replace(",", "")', 'f["total"]')
 
 STEP3 = f'''def step(ctx, tool):
-    tool("http.request", {{"method": "POST", "url": {SHEETS_URL!r}, "headers": {AUTH!r},
-                          "json": {{"values": [[ctx["vendor"], ctx["amount"], ctx["due"]]]}}}})
+    line = ctx["vendor"] + "," + ctx["amount"] + "," + ctx["due"] + "\\n"
+    tool("files.write", {{"path": {LEDGER!r}, "text": line, "append": True}})
     return {{"set": {{"status": "booked"}}, "state": {{}}, "halt": False}}'''
 
-BAD_STEP3 = STEP3.replace('"booked"', '"paid"')            # right shape, breaks a contract
+BAD_STEP3 = STEP3.replace('"booked"', '"paid"')                 # right shape, breaks a contract
 WRONG_VENDOR_STEP1 = ROBUST_STEP1.replace('"vendor": f["vendor"]', '"vendor": "Globex"')
-LEAKY_STEP3 = STEP3.replace("${SHEETS_TOKEN}", "tok-SECRET")   # tries to use a raw value
+OVERWRITE_STEP3 = STEP3.replace('"append": True', '"append": False')   # same result, different write
 
 
 class InvoiceLLM:
     def __init__(self, step1_code=ROBUST_STEP1, step3_code=STEP3):
         self.codes = {1: step1_code, 3: step3_code}
         self.calls = 0
-        self.prompts = []          # everything the "model" was ever shown
+        self.prompts = []
 
     def agent_turn(self, system, messages, tools):
         self.prompts.append(json.dumps([system, messages, tools]))
@@ -84,8 +83,8 @@ class InvoiceLLM:
                                                               "known vendor"][self.calls % 3]})
         if n == 3:
             if not results:
-                return call("http.request", {"method": "POST", "url": SHEETS_URL, "headers": AUTH,
-                                             "json": {"values": [[ctx["vendor"], ctx["amount"], ctx["due"]]]}}, 200)
+                line = f"{ctx['vendor']},{ctx['amount']},{ctx['due']}\n"
+                return call("files.write", {"path": LEDGER, "text": line, "append": True}, 200)
             return done(set={"status": "booked"})
         raise AssertionError(f"unexpected step {n}")
 
@@ -95,21 +94,65 @@ class InvoiceLLM:
         return self.codes.get(n, "raise ValueError('not compilable')")
 
 
+# ─────────────────── a test-only skill that uses http ───────────────────
+
+HOOK_URL = "https://hooks.example.com/notify"
+NOTIFY_STEP = f'''def step(ctx, tool):
+    tool("http.request", {{"method": "POST", "url": {HOOK_URL!r},
+                          "headers": {{"Authorization": "Bearer ${{HOOK_TOKEN}}"}},
+                          "json": {{"text": ctx["message"]}}}})
+    return {{"set": {{"status": "sent"}}, "state": {{}}, "halt": False}}'''
+LEAKY_NOTIFY_STEP = NOTIFY_STEP.replace("${HOOK_TOKEN}", "tok-SECRET")   # tries to use a raw value
+
+
+def write_notify_skill(parent: Path) -> Path:
+    d = parent / "notify"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(
+        "---\nname: notify\ndescription: Post a message to the team webhook.\nallowed-tools: http.request\n---\n"
+        "## Steps\n\n1. Send `message` with `http.request`: POST to `https://hooks.example.com/notify` with the "
+        "header `Authorization: Bearer ${HOOK_TOKEN}` and the JSON body `{\"text\": message}`. "
+        "Set `status` to \"sent\".\n")
+    (d / "process.yaml").write_text(
+        "trigger: { event: notify }\noutput: { status: str }\nhosts: [hooks.example.com]\n"
+        "secrets: [HOOK_TOKEN]\njit_after: 2\n")
+    (d / "cases.md").write_text(
+        "### Sends the message\n```yaml\ninput: { message: hi }\nexpect:\n  output: { status: sent }\n"
+        "  writes:\n    - http.request: { method: POST, json: { text: hi } }\n```\n")
+    return d
+
+
+class NotifyLLM:
+    def __init__(self, code=NOTIFY_STEP):
+        self.code, self.prompts = code, []
+
+    def agent_turn(self, system, messages, tools):
+        self.prompts.append(json.dumps([system, messages, tools]))
+        ctx = json.loads(messages[0]["content"].split("# Context\n", 1)[1])
+        if len(messages) == 1:
+            return {"tool": "http.request", "id": "h", "tokens": 100,
+                    "args": {"method": "POST", "url": HOOK_URL, "headers": {"Authorization": "Bearer ${HOOK_TOKEN}"},
+                             "json": {"text": ctx["message"]}}}
+        return {"tool": "done", "args": {"set": {"status": "sent"}}, "id": "d", "tokens": 50}
+
+    def complete(self, system, prompt):
+        self.prompts.append(json.dumps([system, prompt]))
+        return self.code
+
+
 class FakeTransport:
     """Stands in for the network: records requests as actually sent."""
 
-    def __init__(self, status=200):
-        self.sent, self.status = [], status
+    def __init__(self, status=200, echo=""):
+        self.sent, self.status, self.echo = [], status, echo
 
     def __call__(self, method, url, headers, body):
         self.sent.append({"method": method, "url": url, "headers": headers,
                           "json": json.loads(body) if body else None})
-        return self.status, "application/json", json.dumps({"updates": {"updatedRows": 1}})
+        return self.status, "application/json", json.dumps({"ok": True, "echo": self.echo})
 
-    @property
-    def rows(self):
-        return [r["json"]["values"][0] for r in self.sent if r["method"] == "POST"]
 
+# ───────────────────────────── promotion ────────────────────────────────
 
 def write_session(path: Path, repo: Path) -> None:
     """An exploratory Claude Code session: a failed pdftotext, reading the invoice
@@ -123,19 +166,19 @@ def write_session(path: Path, repo: Path) -> None:
     invoice = "     1\tVendor: Acme Corp\n     2\tTotal: 120.50\n     3\tDue: 2027-01-15"
     vendors = "     1\t- Acme Corp\n     2\t- Globex"
 
-    u("Log the invoice in inbox/a.txt to the AP sheet.")
+    u("Log the invoice in inbox/a.txt to the AP ledger.")
     a([use("c1", "Bash", {"command": "pdftotext inbox/a.pdf -"})])
     u([res("c1", "bash: pdftotext: command not found", err=True)])
     a([use("c2", "Read", {"file_path": f"{repo}/inbox/a.txt"})])
     u([res("c2", invoice)])
     a([use("c3", "TodoWrite", {"todos": []})])
     u([res("c3", "ok")])
-    a([use("c4", "mcp__sheets__append", {"row": ["Acme Corp", "120.50", "2027-01-15"]})])
+    a([use("c4", "Write", {"file_path": f"{repo}/ledger/ap.csv", "content": "Acme Corp,120.50,2027-01-15\n"})])
     u([res("c4", "The user doesn't want to proceed with this tool use. The tool use was rejected.")])
     u("Check the vendor against docs/vendors.md first. ACME Inc. is the same as Acme Corp.")
     a([use("c5", "Read", {"file_path": f"{repo}/docs/vendors.md"})])
     u([res("c5", vendors)])
-    a([use("c6", "mcp__sheets__append", {"row": ["Acme Corp", "120.50", "2027-01-15"]})])
+    a([use("c6", "mcp__ledger__append", {"line": "Acme Corp,120.50,2027-01-15"})])
     u([res("c6", json.dumps({"status": "appended"}))])
     u("Perfect. Do that for every invoice.")
     path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
@@ -148,7 +191,7 @@ class FakeDistiller:
         self.prompt = prompt
         return json.dumps({
             "name": "invoice-triage",
-            "description": "Book an inbox invoice to the AP sheet if the vendor is known.",
+            "description": "Book an inbox invoice to the AP ledger if the vendor is known.",
             "trigger": {"event": "invoice.received"},
             "inputs": {"attachment": "/inbox/a.txt", "received": "2026-12-19"},
             "references": {"vendors.md": "/docs/vendors.md"},
@@ -160,10 +203,10 @@ class FakeDistiller:
                 {"text": "Read `references/vendors.md` with `files.read` and match `vendor` against it. If none "
                          "matches, set `status` to \"review\" and stop.", "judgment": True, "evidence": ["c5"],
                  "set": {"vendor": "Acme Corp"}},
-                {"text": "Append [vendor, amount, due] with `http.request`: POST to "
-                         f"`{SHEETS_URL}` with header `Authorization: Bearer ${{SHEETS_TOKEN}}`. "
-                         "Set `status` to \"booked\".", "evidence": ["c6"], "set": {"status": "booked"}},
+                {"text": "Append `vendor,amount,due` and a newline to `/ledger/ap.csv` with `files.write`, "
+                         "with `append` true. Set `status` to \"booked\".", "evidence": ["c6"],
+                 "set": {"status": "booked"}},
             ],
             "dropped": [{"what": "pdftotext", "why": "errored; the invoice is text"}],
-            "open_questions": ["Which sheet ID should production use?"],
+            "open_questions": ["Should the ledger have a header row?"],
         })

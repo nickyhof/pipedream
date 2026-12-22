@@ -270,6 +270,8 @@ def promote(session_path: str | Path, out_dir: str | Path, llm: LLM,
     hosts = sorted({urlparse(u).hostname for u in re.findall(r"https://[^\s`\"']+", text)} - {None})
     secrets = sorted(set(SECRET_REF.findall(text)))
     read_dirs = sorted({"/" + p.strip("/").split("/")[0] + "/" for p in fixtures})
+    write_dirs = sorted({"/" + p.strip("/").split("/")[0] + "/" for st in d.steps if "files.write" in st.text
+                         for p in re.findall(r"`(/[^`\s]+)`", st.text)})
 
     items = []
     by_id = {c.id: c for c in kept}
@@ -286,7 +288,7 @@ def promote(session_path: str | Path, out_dir: str | Path, llm: LLM,
         if p not in reads:
             items.append(f"references/{n} should come from `{p}`, which the session didn't read — add it by hand")
     items.append(f"Permissions derived from the steps: hosts {hosts or 'none'}, secrets {secrets or 'none'}, "
-                 f"files.read {read_dirs or 'none'} — confirm each")
+                 f"files.read {read_dirs or 'none'}, files.write {write_dirs or 'none'} — confirm each")
     items += [f"Contract `{e}` was proposed — confirm it" for e in d.ensures]
     items += [f"Dropped: {x.get('what')} — {x.get('why')}" for x in d.dropped]
     items += [f"Open question: {q}" for q in d.open_questions]
@@ -305,8 +307,9 @@ def promote(session_path: str | Path, out_dir: str | Path, llm: LLM,
             "promoted_from": f"{Path(session_path).name} @ {datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}",
             "trigger": d.trigger, "output": d.output, "ensures": d.ensures}
     proc |= {k: v for k, v in [("hosts", hosts), ("secrets", secrets)] if v}
-    if read_dirs:
-        proc["files"] = {"read": read_dirs}
+    files = {k: v for k, v in [("read", read_dirs), ("write", write_dirs)] if v}
+    if files:
+        proc["files"] = files
     (skill / "process.yaml").write_text(dump(proc))
     (skill / "cases.md").write_text("# Cases\n\n### Recorded session\n```yaml\n" + dump(case) + "```\n")
     for n, body in references.items():
