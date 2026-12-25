@@ -135,3 +135,22 @@ def test_check_flags_orphaned_judgment_and_malformed_scripts(skills):
     assert "step_9.py matches no step" in problems
     assert "step_2.py: step 2 is [judgment]" in problems
     assert "step_1.py: missing the `# step-hash:`" in problems
+
+
+def test_record_workflow_chain(skills, monkeypatch, capsys):
+    """What .github/workflows/record.yml runs: `test --live`, then `compile` offline
+    from the new recording. The scripted model stands in for Claude here."""
+    monkeypatch.setattr(cli, "AnthropicLLM", lambda model: InvoiceLLM())
+    assert cli.main(["test", "--live", str(skills)]) == 0
+    assert (skills / "invoice-triage" / "recordings" / "cases.json").exists()
+    assert (skills / "ledger-append" / "recordings" / "cases.json").exists()
+
+    monkeypatch.setattr(cli, "AnthropicLLM", None)                # compile must not need the model
+    assert cli.main(["compile", str(skills)]) == 0
+    assert (skills / "invoice-triage" / "scripts" / "step_3.py").exists()
+    assert (skills / "ledger-append" / "scripts" / "step_1.py").exists()
+
+    capsys.readouterr()
+    assert cli.main(["check", str(skills)]) == 0
+    assert cli.main(["test", "--strict", str(skills)]) == 0       # what CI runs after the PR merges
+    assert "✓ Name variant matches the listed vendor" in capsys.readouterr().out

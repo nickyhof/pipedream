@@ -1,0 +1,97 @@
+name: record
+
+# Run skills against Claude, compile their stable steps, and open a pull request
+# with the recordings and scripts. Start it from the Actions tab.
+#
+# Needs the repository secret ANTHROPIC_API_KEY, and "Allow GitHub Actions to
+# create and approve pull requests" under Settings → Actions → General.
+
+on:
+  workflow_dispatch:
+    inputs:
+      skills:
+        description: Skill folder, or a folder of skills
+        default: .claude/skills
+      model:
+        description: Model to record against
+        default: claude-sonnet-5-5
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: record
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    env:
+      SKILLS: ${{ inputs.skills }}
+      MODEL: ${{ inputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+
+      - name: Check skills
+        run: pipedream check "$SKILLS"
+
+      - name: Run every case against Claude and record
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -o pipefail
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add the repository secret ANTHROPIC_API_KEY (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          pipedream test --live --model "$MODEL" "$SKILLS" | tee test.txt
+
+      - name: Compile stable steps from the recording (offline)
+        run: |
+          set -o pipefail
+          pipedream compile "$SKILLS" | tee compile.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Recorded against \`$MODEL\`"
+            echo '```'
+            cat test.txt 2>/dev/null || echo "(no test output)"
+            echo '```'
+            echo "### Compile"
+            echo '```'
+            cat compile.txt 2>/dev/null || echo "(not run)"
+            echo '```'
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git status --porcelain -- .claude/skills)" ]; then
+            echo "Nothing changed: recordings and scripts are already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="record/${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -- .claude/skills
+          git commit -m "Record skills against $MODEL"
+          git push origin "$branch"
+          {
+            echo "Recorded every case against \`$MODEL\` and compiled the stable steps from that recording."
+            echo
+            echo "Review the scripts like any code. Once merged, CI replays the recordings on every push."
+            echo
+            cat summary.md
+          } > body.md
+          gh pr create --base "${GITHUB_REF_NAME}" --head "$branch" \
+            --title "Record skills against $MODEL" --body-file body.md

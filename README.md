@@ -147,6 +147,18 @@ itself; only ledger-append can, and only under `/ledger/`.
 - `pipedream test` on the caller compiles the called skill's steps too, and the
   caller's cases check the writes it makes.
 
+## Recording in CI
+
+The **record** workflow (Actions tab → record → Run workflow) runs every case
+against Claude, compiles the stable steps from that recording, and opens a pull
+request with `recordings/` and `scripts/` for you to review. It needs:
+
+- the repository secret `ANTHROPIC_API_KEY` (Settings → Secrets and variables → Actions), and
+- "Allow GitHub Actions to create and approve pull requests" (Settings → Actions → General).
+
+GitHub doesn't start other workflows for pull requests opened by a workflow, so
+close and reopen the PR (or push a commit to it) to run CI on it.
+
 ## Compiled steps in git
 
 `pipedream compile` runs a skill's cases exactly like `pipedream test`, and if
