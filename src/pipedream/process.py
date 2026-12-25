@@ -33,7 +33,7 @@ TYPES = {"str": str, "int": int, "float": float, "bool": bool,
          "Decimal": Decimal, "date": date, "datetime": datetime, "list": list, "dict": dict}
 JSON_TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean",
               "Decimal": "string", "date": "string", "datetime": "string", "list": "array", "dict": "object"}
-PRIMITIVES = {"files.read", "files.write", "http.request"}
+PRIMITIVES = {"files.read", "files.write", "http.request", "approval.request"}
 SKILL_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 SECRET_REF = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 
@@ -55,6 +55,7 @@ class Expect(BaseModel):
     model_config = ConfigDict(extra="forbid")
     output: dict[str, Any] = Field(default_factory=dict)   # listed fields must match
     violations: list[str] | None = None                    # contracts expected to fail
+    pending: bool | None = None                            # true: the run must park for approval
     writes: list[dict[str, Any]] | None = None             # committed writes, in order; listed fields must match
 
 

@@ -22,12 +22,12 @@ def copy_skill(tmp_path, old=None, new=None, file="cases.md"):
 def test_example_cases_pass_interpreted_and_compiled():
     report = run_cases(Spec.load(SKILL), InvoiceLLM())
     assert report.ok, report.render()
-    assert report.compiled_steps == [1, 3] and report.callees == {"ledger-append": [1]}
+    assert report.compiled_steps == [1, 3, 4] and report.callees == {"ledger-append": [1]}
     modes = {c.title: (c.interpreted.steps, c.compiled.steps) for c in report.cases}
-    assert modes["Known vendor is booked"] == ("I J I", "C J C")
+    assert modes["Known vendor is booked"] == ("I J I I", "C J C C")
     assert modes["Unknown vendor goes to review and writes nothing"] == ("I J", "C J")
-    assert modes["Negative total is rejected with no side effects"][1] == "C J C → I R I"
-    assert "compiled steps 1, 3 · judgment 2" in report.render()
+    assert modes["Negative total is rejected with no side effects"][1] == "C J C C → I R I I"
+    assert "compiled steps 1, 3, 4 · judgment 2" in report.render()
     assert "calls ledger-append — compiled steps 1" in report.render()
 
 
@@ -60,12 +60,12 @@ def test_compiled_code_with_a_different_write_is_rejected():
 
 def test_wrong_compiled_code_is_rejected_before_it_runs():
     report = run_cases(Spec.load(SKILL), InvoiceLLM(step1_code=WRONG_VENDOR_STEP1))
-    assert report.compiled_steps == [3] and report.ok
+    assert report.compiled_steps == [3, 4] and report.ok
 
 
 def test_steps_that_fail_to_compile_are_reported_not_hidden():
     report = run_cases(Spec.load(SKILL), InvoiceLLM(step1_code=NAIVE_STEP1))
-    assert report.ok and report.compiled_steps == [3] and "not compiled 1" in report.render()
+    assert report.ok and report.compiled_steps == [3, 4] and "not compiled 1" in report.render()
 
 
 def test_reference_files_are_part_of_the_skill(tmp_path):

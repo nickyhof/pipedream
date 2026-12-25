@@ -58,6 +58,7 @@ class Tool:
     effect: bool | Callable[[dict], bool] = False   # True, or decided per call (http: POST yes, GET no)
     check: Callable[[dict], Any] | None = None      # policy check, run before the call is made or held
     skill: Spec | None = None                       # set for `skills.<name>` tools
+    owner: str | None = None                        # skill whose policy this tool enforces
 
     def is_write(self, args: dict, writes: set[str] = frozenset()) -> bool:
         return self.name in writes or (self.effect(args) if callable(self.effect) else bool(self.effect))
@@ -118,23 +119,30 @@ class ToolGate:
 
     def flush(self) -> list[str]:
         """Run the held writes, in order. Returns errors; a write that fails stops the rest."""
-        errors = []
-        for i, (name, args, tool) in enumerate(self.journal):
-            try:
-                result = tool.fn(**args)
-            except Exception as e:
-                errors.append(f"{name} failed: {type(e).__name__}: {e}")
-                errors += [f"{n} not run" for n, _, _ in self.journal[i + 1:]]
-                break
-            if isinstance(result, dict) and isinstance(result.get("status"), int) and result["status"] >= 400:
-                errors.append(f"{name} returned HTTP {result['status']}")
-                errors += [f"{n} not run" for n, _, _ in self.journal[i + 1:]]
-                break
+        errors = send([(n, a, t) for n, a, t in self.journal if n != "approval.request"])
         self.journal.clear()
         return errors
 
     def visible(self) -> list[Tool]:
         return [t for n, t in self.registry.items() if n in self.allowed]
+
+
+def send(entries: list[tuple[str, dict, Tool]]) -> list[str]:
+    """Perform held writes in order; the first failure stops the rest."""
+    errors = []
+    for i, (name, args, tool) in enumerate(entries):
+        try:
+            result = tool.fn(**args)
+        except Exception as e:
+            errors.append(f"{name} failed: {type(e).__name__}: {e}")
+            errors += [f"{n} not run" for n, _, _ in entries[i + 1:]]
+            break
+        if isinstance(result, dict) and isinstance(result.get("status"), int) and result["status"] >= 400:
+            errors.append(f"{name} returned HTTP {result['status']}")
+            errors += [f"{n} not run" for n, _, _ in entries[i + 1:]]
+            break
+    return errors
+
 
 
 # ─────────────────────────── store ──────────────────────────────
@@ -143,12 +151,14 @@ class Store:
     """Per-process SQLite: persistent state, per-step JIT cache, recent traces."""
 
     def __init__(self, path: str | None = None):
-        self.db = sqlite3.connect(path or ":memory:")
+        self.db = sqlite3.connect(path or ":memory:", check_same_thread=False)   # callers serialize access
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
             CREATE TABLE IF NOT EXISTS steps (
                 hash TEXT PRIMARY KEY, code TEXT, wins INT DEFAULT 0, shapes TEXT DEFAULT '[]');
             CREATE TABLE IF NOT EXISTS traces (hash TEXT, entry TEXT, result TEXT, reads TEXT, writes TEXT);
+            CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, created TEXT, input TEXT,
+                                                writes TEXT, state TEXT, requests TEXT);
         """)
 
     def snapshot(self) -> dict:
@@ -197,6 +207,28 @@ class Store:
     def set_code(self, h: str, code: str | None) -> None:
         with self.db:
             self.db.execute("UPDATE steps SET code=? WHERE hash=?", (code, h))
+
+    def park(self, inp: dict, writes: list, state: dict, requests: list) -> str:
+        import uuid
+        from datetime import datetime, timezone
+        pid = uuid.uuid4().hex[:8]
+        with self.db:
+            self.db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?)",
+                            (pid, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             json.dumps(inp, default=str), json.dumps(writes), json.dumps(state), json.dumps(requests)))
+        return pid
+
+    def pending(self) -> list[dict]:
+        cols = ("id", "created", "input", "writes", "state", "requests")
+        return [{c: (json.loads(v) if c in ("input", "writes", "state", "requests") else v) for c, v in zip(cols, row)}
+                for row in self.db.execute("SELECT * FROM pending ORDER BY created")]
+
+    def take_pending(self, pid: str) -> dict | None:
+        row = next((p for p in self.pending() if p["id"] == pid), None)
+        if row:
+            with self.db:
+                self.db.execute("DELETE FROM pending WHERE id=?", (pid,))
+        return row
 
     def evict(self, h: str) -> None:
         """Drop compiled code and reset wins: the step must earn compilation again."""
@@ -380,6 +412,10 @@ class RunResult:
     note: str = ""
     tokens: int = 0               # LLM tokens, reference runs included
     write_errors: list[str] = field(default_factory=list)   # held writes that failed when flushed
+    reads: list = field(default_factory=list)       # every read and skill call the run made
+    pending: str | None = None                      # approval id, if the run is waiting for a person
+    approvals: list = field(default_factory=list)   # what was asked
+    held: list = field(default_factory=list)        # writes waiting for approval, as {tool: args}
 
     @property
     def ok(self) -> bool:
@@ -397,6 +433,8 @@ class RunResult:
             bits.append(f"evicted steps {self.evicted}")
         if self.write_errors:
             bits.append(f"write errors={self.write_errors}")
+        if self.pending:
+            bits.append(f"waiting for approval {self.pending}: {[a.get('summary') for a in self.approvals]}")
         if self.note:
             bits.append(self.note)
         return "  ".join(bits)
@@ -410,13 +448,15 @@ class Runtime:
 
     def __init__(self, llm: LLM, tools: list[Tool] = (), root: str | Path = ".",
                  env: dict[str, str] | None = None, transport=None, auto_compile: bool = True,
-                 primitives_for: Callable[[Spec], list[Tool]] | None = None):
+                 primitives_for: Callable[[Spec], list[Tool]] | None = None,
+                 store_for: Callable[[Spec], Store] | None = None):
         self.llm = llm
         self.extra = {t.name: t for t in tools}
         self.root, self.env, self.transport = Path(root), env, transport
         self.auto_compile = auto_compile      # False: collect traces, compile via compile_steps()
         self.primitives_for = primitives_for  # override how primitives are built (cases use fixtures)
         self.use_compiled = True              # False: interpret every step (the first pass of a test)
+        self.store_for = store_for or (lambda s: Store(s.state_path))
         self.scripts: dict[str, dict[int, Any]] = {}   # skill → committed scripts installed at register
         self.specs: list[Spec] = []
         self.stores: dict[str, Store] = {}
@@ -436,6 +476,8 @@ class Runtime:
         if primitives is None:
             primitives = (self.primitives_for(spec) if self.primitives_for else
                           make_primitives(spec, self.root, self.env, self.transport or urllib_transport))
+        for t in primitives:
+            t.owner = spec.name
         skills = {}
         for t in spec.tools:
             if t.startswith("skills."):
@@ -447,7 +489,7 @@ class Runtime:
             raise ValueError(f"{spec.name}: no implementation for tools {sorted(missing)}")
         self.specs.append(spec)
         self.toolsets[spec.name] = toolset
-        self.stores[spec.name] = store or Store(spec.state_path)
+        self.stores[spec.name] = store or self.store_for(spec)
         self.install_scripts(spec)
         return spec
 
@@ -470,9 +512,33 @@ class Runtime:
     # ---- one run ----
     def run(self, spec: Spec, inp: dict) -> RunResult:
         final, r = self._run(spec, inp)
-        if final:
-            r.write_errors = self._commit(spec, self.stores[spec.name], final)
+        if not final:
+            return r
+        store = self.stores[spec.name]
+        approvals = [a for n, a, _ in final.gate.journal if n == "approval.request"]
+        if approvals:
+            held = [(t.owner or spec.name, n, a) for n, a, t in final.gate.journal if n != "approval.request"]
+            r.pending = store.park(norm(inp), held, final.state_updates, approvals)
+            r.approvals, r.held = approvals, [{n: a} for _, n, a in held]
+        else:
+            r.write_errors = self._commit(spec, store, final)
         return r
+
+    def pending(self, spec: Spec) -> list[dict]:
+        return self.stores[spec.name].pending()
+
+    def approve(self, spec: Spec, pid: str) -> list[str]:
+        """Send a parked run's writes, each with the policy of the skill that staged it."""
+        row = self.stores[spec.name].take_pending(pid)
+        if row is None:
+            raise KeyError(f"no pending approval {pid} for {spec.name}")
+        errors = send([(n, a, self.toolsets[owner][n]) for owner, n, a in row["writes"]])
+        self.stores[spec.name].commit_state(row["state"])
+        return errors
+
+    def reject(self, spec: Spec, pid: str) -> None:
+        if self.stores[spec.name].take_pending(pid) is None:
+            raise KeyError(f"no pending approval {pid} for {spec.name}")
 
     def _call_skill(self, callee: Spec, args: dict):
         """Run a called skill without committing. Returns its output, its held writes,
@@ -491,6 +557,11 @@ class Runtime:
         """Execute, with blame if compiled steps broke a contract. Returns the attempt
         to commit (None if the run failed) and the result. Commits nothing."""
         store = self.stores[spec.name]
+        if spec.input:
+            try:
+                inp = {**inp, **spec.input_model.model_validate(inp).model_dump()}
+            except ValidationError as e:
+                return None, RunResult(spec.name, "", None, error=f"input: {str(e).splitlines()[0]}")
         att = self._execute(spec, store, inp, use_compiled=self.use_compiled)
         evicted = [t.index for t in att.trace if t.mode == "I*"]
 
@@ -621,4 +692,5 @@ class Runtime:
     def _result(spec: Spec, att: Attempt, evicted: list[int], note: str = "",
                 tokens: int | None = None) -> RunResult:
         return RunResult(spec.name, att.modes, att.output, att.violations, att.error,
-                         sorted(set(evicted)), note, att.budget.used if tokens is None else tokens)
+                         sorted(set(evicted)), note, att.budget.used if tokens is None else tokens,
+                         reads=[r for t in att.trace for r in t.reads])

@@ -49,6 +49,9 @@ def cmd_test(args) -> int:
                 print(f"    {p}")
             failed += 1
             continue
+        drafts = spec.dir / "drafts.md"
+        if drafts.exists() and (n := drafts.read_text().count("\n### ")):
+            print(f"! {spec.name}: {n} draft case(s) from production in drafts.md, waiting for review")
         rec = spec.recording
         if args.live:
             llm = Recording(rec, AnthropicLLM(args.model))
@@ -128,6 +131,52 @@ def cmd_compile(args) -> int:
     return 1 if failed else 0
 
 
+def server(args, live: bool):
+    from .server import Server
+    llm = AnthropicLLM(args.model) if live else None
+    return Server(process_files(args.paths), llm, root=args.root, state=args.state)
+
+
+def cmd_serve(args) -> int:
+    srv = server(args, live=True)
+    if args.once:
+        for r in srv.tick():
+            print(r)
+        return 0
+    srv.serve_forever(args.interval, args.host, args.port)
+    return 0
+
+
+def cmd_run(args) -> int:
+    srv = server(args, live=True)
+    spec = Spec.load(args.paths[0])
+    r = srv.run(srv.specs[spec.name], json.loads(args.input), "cli")
+    print(r)
+    return 0 if r.ok else 1
+
+
+def cmd_pending(args) -> int:
+    rows = server(args, live=False).pending()
+    for p in rows:
+        print(f"{p['id']}  {p['skill']}  {p['created']}  " + "; ".join(r.get("summary", "") for r in p["requests"]))
+        for w in p["writes"]:
+            print(f"    would {w[1]} {json.dumps(w[2])}")
+    if not rows:
+        print("nothing waiting for approval")
+    return 0
+
+
+def cmd_decide(args) -> int:
+    srv = server(args, live=False)
+    if args.cmd == "approve":
+        errors = srv.approve(args.id)
+        print(f"approved {args.id}" + (f"; write errors: {errors}" if errors else ""))
+        return 1 if errors else 0
+    srv.reject(args.id)
+    print(f"rejected {args.id}; nothing was written")
+    return 0
+
+
 def cmd_promote(args) -> int:
     from .promote import promote
     tool_map = json.loads(Path(args.tool_map).read_text()) if args.tool_map else {}
@@ -159,6 +208,34 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--live", action="store_true", help="call the model and (re)record responses")
     k.add_argument("--model", default=DEFAULT_MODEL)
     k.set_defaults(fn=cmd_compile)
+
+    def hosted(parser, paths="*"):
+        parser.add_argument("paths", nargs=paths, help=f"skill folders (default: {DEFAULT_SKILLS})")
+        parser.add_argument("--root", default=".", help="repository root the primitives see")
+        parser.add_argument("--state", default=".pipedream", help="folder for stores, run log and drafts state")
+        parser.add_argument("--model", default=DEFAULT_MODEL)
+
+    v = sub.add_parser("serve", help="run skills on their file, schedule and event triggers")
+    hosted(v)
+    v.add_argument("--interval", type=float, default=5, help="seconds between trigger checks")
+    v.add_argument("--port", type=int, help="also serve webhooks and approvals over HTTP")
+    v.add_argument("--host", default="127.0.0.1")
+    v.add_argument("--once", action="store_true", help="check triggers once and exit (for cron)")
+    v.set_defaults(fn=cmd_serve)
+
+    r = sub.add_parser("run", help="run one skill once with a JSON input")
+    hosted(r, paths=1)
+    r.add_argument("--input", default="{}")
+    r.set_defaults(fn=cmd_run)
+
+    q = sub.add_parser("pending", help="list runs waiting for approval")
+    hosted(q)
+    q.set_defaults(fn=cmd_pending)
+    for name in ("approve", "reject"):
+        a = sub.add_parser(name, help=f"{name} a run waiting for approval")
+        a.add_argument("id")
+        hosted(a)
+        a.set_defaults(fn=cmd_decide)
 
     p = sub.add_parser("promote", help="turn a Claude Code session into a draft process")
     p.add_argument("session")

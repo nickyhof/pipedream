@@ -38,12 +38,12 @@ def compile_all(skills):
 def test_compile_writes_scripts_after_cases_pass(skills, capsys):
     assert compile_all(skills) == 0
     out = capsys.readouterr().out
-    assert "wrote scripts/step_1.py" in out and "wrote scripts/step_3.py" in out
+    assert "wrote scripts/step_1.py" in out and "wrote scripts/step_4.py" in out
     invoice = Spec.load(skills / "invoice-triage")
-    assert sorted(p.name for p in (skills / "invoice-triage" / "scripts").iterdir()) == ["step_1.py", "step_3.py"]
+    assert sorted(p.name for p in (skills / "invoice-triage" / "scripts").iterdir()) == ["step_1.py", "step_3.py", "step_4.py"]
     assert (skills / "ledger-append" / "scripts" / "step_1.py").exists()
-    script = parse(skills / "invoice-triage" / "scripts" / "step_3.py")
-    assert script.step_hash == invoice.steps[2].hash and "skills.ledger-append" in script.code
+    script = parse(skills / "invoice-triage" / "scripts" / "step_4.py")
+    assert script.step_hash == invoice.steps[3].hash and "skills.ledger-append" in script.code
     assert check(invoice) == []
 
 
@@ -52,9 +52,9 @@ def test_test_proves_the_committed_scripts_without_compiling(skills):
     llm = InvoiceLLM()
     report = run_cases(Spec.load(skills / "invoice-triage"), llm)
     assert report.ok, report.render()
-    assert report.scripts == {"invoice-triage": [1, 3], "ledger-append": [1]}
+    assert report.scripts == {"invoice-triage": [1, 3, 4], "ledger-append": [1]}
     assert llm.compile_calls == 0                       # nothing was compiled: the scripts were proven
-    assert "compiled steps 1, 3 (scripts: 1, 3)" in report.render()
+    assert "compiled steps 1, 3, 4 (scripts: 1, 3, 4)" in report.render()
 
 
 def test_editing_a_step_makes_only_its_script_stale(skills, capsys):
@@ -63,17 +63,17 @@ def test_editing_a_step_makes_only_its_script_stale(skills, capsys):
     skill.write_text(skill.read_text().replace('Set `status` to "booked".', 'Then set `status` to "booked".'))
     spec = Spec.load(skills / "invoice-triage")
     problems = check(spec)
-    assert any("scripts/step_3.py is stale" in p for p in problems)
-    assert not any("step_1.py" in p for p in problems)
+    assert any("scripts/step_4.py is stale" in p for p in problems)
+    assert not any("step_1.py" in p or "step_3.py" in p for p in problems)
 
     rt = Runtime(InvoiceLLM(), root=skills.parent)
     rt.register(spec)
-    assert sorted(rt.scripts["invoice-triage"]) == [1]           # the stale script is not installed
+    assert sorted(rt.scripts["invoice-triage"]) == [1, 3]        # the stale script is not installed
 
     record(skills / "invoice-triage")                            # prompts changed: re-record
     capsys.readouterr()
     assert cli.main(["compile", str(skills / "invoice-triage")]) == 0
-    assert "updated scripts/step_3.py" in capsys.readouterr().out
+    assert "updated scripts/step_4.py" in capsys.readouterr().out
     assert check(Spec.load(skills / "invoice-triage")) == []
 
 
@@ -108,7 +108,7 @@ def test_compile_writes_nothing_when_cases_fail(skills, capsys):
 def test_reviewed_mode_runs_only_committed_scripts(skills):
     (skills.parent / "inbox").mkdir()
     (skills.parent / "inbox" / "a.txt").write_text("Vendor: Globex\nTotal: 480.00\nDue: 2027-01-10\n")
-    fire = lambda rt: rt.dispatch("invoice.received", {"attachment": "/inbox/a.txt", "received": date(2026, 12, 19)})[0]
+    fire = lambda rt: rt.run(rt.specs[-1], {"attachment": "/inbox/a.txt", "received": date(2026, 12, 19)})
 
     for s in ("invoice-triage", "ledger-append"):
         proc = skills / s / "process.yaml"
@@ -116,13 +116,13 @@ def test_reviewed_mode_runs_only_committed_scripts(skills):
     llm = InvoiceLLM()
     rt = Runtime(llm, root=skills.parent)
     rt.register(skills / "invoice-triage")
-    assert [fire(rt).steps for _ in range(3)] == ["I J I"] * 3
+    assert [fire(rt).steps for _ in range(3)] == ["I J I I"] * 3
     assert llm.compile_calls == 0                                # never compiles on its own
 
     compile_all(skills)
     rt = Runtime(InvoiceLLM(), root=skills.parent)
     rt.register(skills / "invoice-triage")
-    assert fire(rt).steps == "C J C"                             # reviewed code, from the first run
+    assert fire(rt).steps == "C J C C"                           # reviewed code, from the first run
 
 
 def test_check_flags_orphaned_judgment_and_malformed_scripts(skills):
@@ -147,7 +147,7 @@ def test_record_workflow_chain(skills, monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "AnthropicLLM", None)                # compile must not need the model
     assert cli.main(["compile", str(skills)]) == 0
-    assert (skills / "invoice-triage" / "scripts" / "step_3.py").exists()
+    assert (skills / "invoice-triage" / "scripts" / "step_4.py").exists()
     assert (skills / "ledger-append" / "scripts" / "step_1.py").exists()
 
     capsys.readouterr()

@@ -11,6 +11,7 @@ files:
   /inbox/a.txt: "Vendor: Globex\nTotal: 480.00\nDue: 2027-01-10\n"
 expect:
   output: { vendor: Globex, amount: "480.00", due: "2027-01-10", status: booked }
+  pending: false
   writes:
     - files.write: { path: /ledger/ap.csv, text: "Globex,480.00,2027-01-10\n", append: true }
 ```
@@ -44,4 +45,16 @@ files:
 expect:
   violations: ["amount > 0"]
   writes: []
+```
+
+### Large invoice waits for approval
+```yaml
+input: { attachment: /inbox/e.txt, received: 2026-12-19 }
+files:
+  /inbox/e.txt: "Vendor: Globex\nTotal: 12,500.00\nDue: 2027-01-31\n"
+expect:
+  output: { vendor: Globex, amount: "12500.00", status: booked }
+  pending: true
+  writes:
+    - files.write: { path: /ledger/ap.csv, text: "Globex,12500.00,2027-01-31\n", append: true }
 ```

@@ -40,8 +40,8 @@ runtime allowlist.
 
 ## Primitives instead of integrations
 
-Skills reach the world through three built-in tools — `files.read`,
-`files.write`, `http.request` — rather than a server per integration. An
+Skills reach the world through built-in tools — `files.read`,
+`files.write`, `http.request`, plus `approval.request` — rather than a server per integration. An
 integration is then steps plus references (the API's docs in `references/`),
 reviewed and tested like any other skill, and compiled once it's stable.
 
@@ -86,6 +86,33 @@ calls ledger-append, which can write only under `/ledger/`.
   without running the callee again.
 - **Accounting and safety.** Callee tokens count toward the caller's run.
   Cycles are refused at registration.
+
+## Approvals
+
+`approval.request` is journaled like a write, so the decision covers every
+write the run made. A run that requested approval must still pass its schema
+and contracts; then, instead of committing, it parks: its held writes (each
+tagged with the skill whose policy will send it), its state updates and the
+requests are stored. Approving sends the writes and commits the state;
+rejecting discards them. The step that asked can't branch on the answer — the
+question is only whether the run's effects happen. Compiled code must request
+approval exactly when the interpreter did, since requests are compared like
+writes. Parked runs don't count toward compilation, and called skills' state is
+not settled for parked runs.
+
+## Serving and the loop back
+
+`pipedream serve` runs skills on `files`, `every` and `event` triggers, with
+state in one folder: a store per skill, a run log, and which files and
+schedules have run. HTTP endpoints cover webhooks and approvals; with no
+`PIPEDREAM_TOKEN` it binds only to localhost.
+
+When a production run fails, its input and the reads it made (repo files, HTTP
+GETs, host tools) become a draft case in the skill's `drafts.md`, with the
+observed violations as the expectation. That closes the loop: production
+failures turn into cases that `pipedream test` can run, once a person decides
+what the right outcome is. Reads made inside called skills aren't captured yet,
+so a draft for a caller may need those fixtures added by hand.
 
 ## A run
 
@@ -201,10 +228,13 @@ Not guaranteed:
   and contracts.
 - **Isolation of compiled code.** It runs with `exec()` and stripped builtins,
   which is not a sandbox. Run it in a subprocess or WASM for real deployments.
+- **Approvals across skill edits.** A parked run stores its writes, not its
+  code: if the skill changes before someone approves, the old run's writes are
+  still what get sent (re-checked against the current permissions).
 - **Atomic external writes.** Held writes are sent in order after the run
   passes; a failure partway is reported, not rolled back.
 - **Integrations with heavy auth.** OAuth refresh flows, streaming and binary
-  formats don't fit three primitives well yet.
+  formats don't fit the primitives well yet.
 
 ## Promotion
 
@@ -222,5 +252,4 @@ lists what a person must confirm. Drafts can be tested but not registered.
   `http.request` and a reference (the API's docs), with HTTP fixtures in its
   cases. Services that use OAuth need a way to mint short-lived tokens first,
   likely a small `oauth.token` primitive.
-- **Production failures become draft cases**, using the recorded reads.
 - **Sandboxed execution** for compiled steps.

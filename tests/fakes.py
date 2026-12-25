@@ -46,7 +46,13 @@ ROBUST_STEP1 = '''def step(ctx, tool):
 
 NAIVE_STEP1 = ROBUST_STEP1.replace('f["total"].replace("$", "").replace(",", "")', 'f["total"]')
 
-STEP3 = '''def step(ctx, tool):
+APPROVAL_STEP = '''def step(ctx, tool):
+    if Decimal(ctx["amount"]) > 10000:
+        tool("approval.request", {"summary": "Book " + ctx["vendor"] + " " + ctx["amount"] + " due " + ctx["due"]})
+        return {"set": {"needs_approval": True}, "state": {}, "halt": False}
+    return {"set": {"needs_approval": False}, "state": {}, "halt": False}'''
+
+RECORD_STEP = '''def step(ctx, tool):
     tool("skills.ledger-append", {"ledger": "ap", "fields": [ctx["vendor"], ctx["amount"], ctx["due"]]})
     return {"set": {"status": "booked"}, "state": {}, "halt": False}'''
 
@@ -59,8 +65,8 @@ LEDGER_STEP = '''def step(ctx, tool):
     tool("files.write", {"path": "/ledger/" + ctx["ledger"] + ".csv", "text": line, "append": True})
     return {"set": {"written": line}, "state": {}, "halt": False}'''
 
-BAD_STEP3 = STEP3.replace('"booked"', '"paid"')                 # right shape, breaks a contract
-WRONG_LEDGER_STEP3 = STEP3.replace('"ledger": "ap"', '"ledger": "ar"')   # calls the skill differently
+BAD_RECORD_STEP = RECORD_STEP.replace('"booked"', '"paid"')     # right shape, breaks a contract
+WRONG_LEDGER_RECORD_STEP = RECORD_STEP.replace('"ledger": "ap"', '"ledger": "ar"')   # calls the skill differently
 WRONG_VENDOR_STEP1 = ROBUST_STEP1.replace('"vendor": f["vendor"]', '"vendor": "Globex"')
 OVERWRITE_LEDGER_STEP = LEDGER_STEP.replace('"append": True', '"append": False')   # same result, different write
 
@@ -68,9 +74,10 @@ OVERWRITE_LEDGER_STEP = LEDGER_STEP.replace('"append": True', '"append": False')
 class InvoiceLLM:
     """Plays the model for invoice-triage and the ledger-append skill it calls."""
 
-    def __init__(self, step1_code=ROBUST_STEP1, step3_code=STEP3, ledger_code=LEDGER_STEP):
-        self.codes = {("invoice-triage", 1): step1_code, ("invoice-triage", 3): step3_code,
-                      ("ledger-append", 1): ledger_code}
+    def __init__(self, step1_code=ROBUST_STEP1, record_code=RECORD_STEP, ledger_code=LEDGER_STEP,
+                 approval_code=APPROVAL_STEP):
+        self.codes = {("invoice-triage", 1): step1_code, ("invoice-triage", 3): approval_code,
+                      ("invoice-triage", 4): record_code, ("ledger-append", 1): ledger_code}
         self.calls = 0
         self.compile_calls = 0
         self.prompts = []
@@ -109,7 +116,12 @@ class InvoiceLLM:
             self.calls += 1
             return done(set={"vendor": match, "match_reason": ["same company", "suffix variant",
                                                               "known vendor"][self.calls % 3]})
-        if n == 3:
+        if n == 3 and process == "invoice-triage" and "approval.request" in {t["name"] for t in tools}:
+            if not results and Decimal(ctx["amount"]) > 10000:
+                return call("approval.request",
+                            {"summary": f"Book {ctx['vendor']} {ctx['amount']} due {ctx['due']}"}, 120)
+            return done(set={"needs_approval": bool(results)})
+        if n == 4 or (n == 3 and "approval.request" not in {t["name"] for t in tools}):
             if not results and "skills.ledger-append" not in {t["name"] for t in tools}:
                 return call("files.write", {"path": "/ledger/ap.csv", "append": True,      # promoted drafts
                                             "text": csv_line([ctx["vendor"], ctx["amount"], ctx["due"]])}, 200)

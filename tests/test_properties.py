@@ -3,7 +3,7 @@ import random
 
 import pytest
 
-from fakes import BAD_STEP3
+from fakes import BAD_RECORD_STEP
 from test_runtime import Env
 
 VENDORS = {"Acme Corp": ["Acme Corp", "ACME Inc.", "acme corporation"], "Globex": ["Globex", "GLOBEX LLC"]}
@@ -28,7 +28,7 @@ def test_compiled_runs_match_interpreted_runs(tmp_path):
         inv = random_invoice(rng)
         a, b = jit.fire(*inv), ref.fire(*inv)
         assert (a.output, a.violations) == (b.output, b.violations), (inv, a, b)
-    assert jit.compiled(1) and jit.compiled(3) and not ref.compiled(1)
+    assert jit.compiled(1) and jit.compiled(4) and not ref.compiled(1)
     assert jit.sheet == ref.sheet
 
 
@@ -38,7 +38,7 @@ def test_every_write_belongs_to_a_committed_booked_run(tmp_path, seed):
     env, booked = Env(tmp_path), []
     for i in range(60):
         if i > 5 and rng.random() < 0.1:
-            env.plant(3, BAD_STEP3)                                     # sabotage the JIT
+            env.plant(4, BAD_RECORD_STEP)                                     # sabotage the JIT
         r = env.fire(*random_invoice(rng))
         if r.ok and r.output["status"] == "booked":
             booked.append([r.output["vendor"], str(r.output["amount"]), str(r.output["due"])])

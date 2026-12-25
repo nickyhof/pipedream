@@ -5,6 +5,8 @@
   files.write    repo paths under `files.write` only; never inside .claude/; held;
                  `append: true` adds to the end of the file
   http.request   HTTPS to `hosts` only; GET/HEAD return, other methods are held
+  approval.request  ask a person to approve the run; it parks after passing its
+                 contracts, with every write held, until someone approves or rejects
 
 Secrets are written as ${NAME}. The model, the prompts, the journal and the
 recordings only ever contain the placeholder; the value is substituted when the
@@ -137,7 +139,19 @@ def docs(spec: Spec) -> dict[str, tuple[str, dict]]:
                 "method": {"type": "string"}, "url": {"type": "string"},
                 "headers": {"type": "object"}, "json": {}, "body": {"type": "string"}},
              "required": ["method", "url"]}),
+        "approval.request": (
+            "Ask a person to approve this run. Give a one-line summary of what will happen. "
+            "The run continues and must still finish; nothing it writes happens until it is approved. "
+            "Returns {status: staged}.",
+            {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
     }
+
+
+def approval_tool(spec: Spec):
+    """The approval primitive: journaled like a write, so the decision is about every write the run made."""
+    from .runtime import Tool
+    d = docs(spec)["approval.request"]
+    return Tool("approval.request", lambda summary: {"status": "requested"}, d[1], d[0], effect=True)
 
 
 def make_primitives(spec: Spec, root: Path, env: dict[str, str] | None = None,
@@ -185,6 +199,7 @@ def make_primitives(spec: Spec, root: Path, env: dict[str, str] | None = None,
              check=lambda a: check_path(spec, a.get("path", ""), write=True, root=root)),
         Tool("http.request", http, d["http.request"][1], d["http.request"][0], effect=http_is_write,
              check=http_check),
+        approval_tool(spec),
     ]
 
 

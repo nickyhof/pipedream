@@ -1,5 +1,5 @@
 # What makes the invoice-triage skill a runnable, provable process.
-trigger: { event: invoice.received }
+trigger: { files: "/inbox/*.txt", input: { attachment: "{path}", received: "{today}" } }
 input: { attachment: str, received: date }
 output: { vendor: str, amount: Decimal, due: date, status: str }
 ensures:

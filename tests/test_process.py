@@ -19,11 +19,13 @@ def copy_skill(tmp_path, edit=None, name="invoice-triage"):
 def test_example_skill_loads():
     spec = Spec.load(SKILL)
     assert spec.name == "invoice-triage" and spec.description.startswith("Book an incoming invoice")
-    assert spec.tools == ["files.read", "skills.ledger-append"]
-    assert [s.judgment for s in spec.steps] == [False, True, False]
+    assert spec.tools == ["files.read", "approval.request", "skills.ledger-append"]
+    assert [s.judgment for s in spec.steps] == [False, True, False, False]
     assert spec.hosts == [] and spec.secrets == []
     assert spec.files_read == ["/inbox/"] and spec.files_write == []        # it can't write files itself
-    assert len(spec.cases) == 4 and spec.cases[3].expect.violations == ["amount > 0"]
+    assert len(spec.cases) == 5 and spec.cases[3].expect.violations == ["amount > 0"]
+    assert spec.cases[4].expect.pending is True
+    assert spec.trigger["files"] == "/inbox/*.txt"
     assert check(spec) == []
 
 
@@ -38,7 +40,7 @@ def test_only_the_steps_section_is_hashed(tmp_path):
 def test_editing_a_step_invalidates_it_and_later_steps(tmp_path):
     a = Spec.load(copy_skill(tmp_path / "a"))
     b = Spec.load(copy_skill(tmp_path / "b", [("SKILL.md", "treating spelling", "treating case, spelling")]))
-    assert [x.hash == y.hash for x, y in zip(a.steps, b.steps)] == [True, False, False]
+    assert [x.hash == y.hash for x, y in zip(a.steps, b.steps)] == [True, False, False, False]
 
 
 @pytest.mark.parametrize("edit, error", [
@@ -71,17 +73,17 @@ def test_contracts():
 
 def test_check_finds_problems(tmp_path):
     d = copy_skill(tmp_path, [
-        ("SKILL.md", "allowed-tools: files.read skills.ledger-append", "allowed-tools: files.read"),
+        ("SKILL.md", "allowed-tools: files.read approval.request skills.ledger-append", "allowed-tools: files.read approval.request"),
         ("SKILL.md", "`references/vendors.md`", "`references/suppliers.md`"),
         ("SKILL.md", "Set `status` to \"booked\".", "Tag it ${OTHER_TOKEN}. Set `status` to \"booked\"."),
-        ("process.yaml", "files:", "hosts: [example.com]\nfiles:"),
+        ("process.yaml", "files:\n  read:", "hosts: [example.com]\nfiles:\n  read:"),
         ("process.yaml", "- amount > 0", "- amount > 0\n  - len(amount) > 1"),
         ("cases.md", "/inbox/a.txt: ", "/secrets/a.txt: "),
     ])
     problems = "\n".join(check(Spec.load(d)))
-    for fragment in ["step 3 uses `skills.ledger-append`, which is not in `allowed-tools`",
+    for fragment in ["step 4 uses `skills.ledger-append`, which is not in `allowed-tools`",
                      "step 2 reads `references/suppliers.md`, which is not in the skill folder",
-                     "step 3 uses ${OTHER_TOKEN}, which is not in `secrets`",
+                     "step 4 uses ${OTHER_TOKEN}, which is not in `secrets`",
                      "`hosts` is set but `http.request` is not in `allowed-tools`",
                      "contract `len(amount) > 1`",
                      "`/secrets/a.txt` is not under `files.read`"]:

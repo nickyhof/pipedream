@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from fakes import BAD_STEP3, NAIVE_STEP1, SKILL, InvoiceLLM
+from fakes import BAD_RECORD_STEP, NAIVE_STEP1, SKILL, InvoiceLLM
 from pipedream.process import Spec
 from pipedream.runtime import DraftSpec, PermissionDenied, Runtime, Tool, ToolGate, validate_compiled
 
@@ -23,8 +23,7 @@ class Env:
     def fire(self, vendor="Globex", total="480.00", due="2027-01-10"):
         self.n += 1
         (self.root / "inbox" / f"{self.n}.txt").write_text(f"Vendor: {vendor}\nTotal: {total}\nDue: {due}\n")
-        return self.runtime.dispatch("invoice.received", {"attachment": f"/inbox/{self.n}.txt",
-                                                          "received": date(2026, 12, 19)})[0]
+        return self.runtime.run(self.spec, {"attachment": f"/inbox/{self.n}.txt", "received": date(2026, 12, 19)})
 
     @property
     def sheet(self):
@@ -43,9 +42,9 @@ def test_interpret_then_compile_cuts_tokens_to_judgment(tmp_path):
     cold = env.fire()
     env.fire()
     warm = env.fire("ACME Inc.", "75.00")
-    assert cold.steps == "I J I" and warm.steps == "C J C"
+    assert cold.steps == "I J I I" and warm.steps == "C J C C"
     assert warm.output["vendor"] == "Acme Corp"
-    assert warm.tokens == 250 and cold.tokens == 1320      # warm: judgment only; cold includes the called skill
+    assert warm.tokens == 250 and cold.tokens == 1470      # warm: judgment only; cold includes the called skill
     assert not env.compiled(2)
     assert len(env.sheet) == 3
 
@@ -61,17 +60,17 @@ def test_crashing_compiled_step_is_evicted_mid_run(tmp_path):
     env.fire(), env.fire()
     assert env.compiled(1)
     r = env.fire(total="$1,200.50")
-    assert r.steps == "I* J C" and r.evicted == [1]
+    assert r.steps == "I* J C C" and r.evicted == [1]
     assert str(r.output["amount"]) == "1200.50"
 
 
 def test_blame_lands_on_the_bad_compiled_step_despite_judgment_noise(tmp_path):
     env = Env(tmp_path)
     env.fire(), env.fire()
-    env.plant(3, BAD_STEP3)
+    env.plant(4, BAD_RECORD_STEP)
     r = env.fire()
-    assert r.steps == "C J C → I R I"
-    assert r.evicted == [3] and env.compiled(1) and not env.compiled(3)
+    assert r.steps == "C J C C → I R I I"
+    assert r.evicted == [4] and env.compiled(1) and not env.compiled(4)
     assert r.output["status"] == "booked" and len(env.sheet) == 3
 
 
@@ -81,13 +80,13 @@ def test_bad_input_keeps_compiled_code_and_writes_nothing(tmp_path):
     r = env.fire(total="-5.00")
     assert r.output is None and r.violations == ["amount > 0"]
     assert "input, not the JIT" in r.note
-    assert env.compiled(1) and env.compiled(3) and len(env.sheet) == 2
+    assert env.compiled(1) and env.compiled(4) and len(env.sheet) == 2
 
 
 def test_compile_must_reproduce_recorded_runs(tmp_path):
     env = Env(tmp_path, InvoiceLLM(step1_code=NAIVE_STEP1))
     env.fire(total="$9.99"), env.fire()
-    assert not env.compiled(1) and env.compiled(3)
+    assert not env.compiled(1) and env.compiled(4)
 
 
 def test_gate_allowlist_and_journal():

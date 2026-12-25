@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .llm import LLM
-from .primitives import check_http, check_path, docs, http_is_write
+from .primitives import approval_tool, check_http, check_path, docs, http_is_write
 from .process import PRIMITIVES, Case, Spec
 from .runtime import RunResult, Runtime, Tool, norm
 
@@ -52,6 +52,9 @@ def expectations(case: Case, r: RunResult, writes: list[dict]) -> list[str]:
             got = norm(r.output.get(k))
             if canon(got) != canon(want):
                 fails.append(f"`{k}`: expected {want!r}, got {got!r}")
+    if e.pending is not None and bool(r.pending) != e.pending:
+        fails.append("expected the run to wait for approval" if e.pending else
+                     f"expected no approval request, got {r.approvals}")
     if e.writes is not None and not matches(e.writes, writes):
         fails.append(f"writes: expected {e.writes}, got {writes}")
     return fails
@@ -157,6 +160,7 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
                  check=lambda a: check_path(s, a.get("path", ""), write=True)),
             Tool("http.request", http_request, d["http.request"][1], d["http.request"][0], effect=http_is_write,
                  check=lambda a: check_http(s, a)),
+            approval_tool(s),
         ]
 
     extra = [Tool(t, capture(t) if t in spec.writes else host_read(t),
@@ -172,7 +176,8 @@ def run_cases(spec: Spec, llm: LLM) -> Report:
             current["case"] = c
             writes.clear()
             store.reset_state(c.state)
-            out.append((runtime.run(spec, c.input), list(writes)))
+            r = runtime.run(spec, c.input)
+            out.append((r, list(r.held) if r.pending else list(writes)))   # parked: the writes it would make
         return out
 
     runtime.use_compiled = False                 # pass 1: the model interprets everything

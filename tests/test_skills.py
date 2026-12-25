@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from fakes import BAD_STEP3, SKILL, WRONG_LEDGER_STEP3, InvoiceLLM
+from fakes import BAD_RECORD_STEP, SKILL, WRONG_LEDGER_RECORD_STEP, InvoiceLLM
 from pipedream.process import Spec, check
 from pipedream.runtime import PermissionDenied, Runtime, SkillFailed
 from test_runtime import Env
@@ -32,7 +32,7 @@ def test_called_skills_writes_wait_for_the_caller(tmp_path):
     contracts. A negative total fails them after step 3 ran: nothing is written."""
     env = Env(tmp_path)
     r = env.fire(total="-5.00")
-    assert r.steps == "I J I" and r.violations == ["amount > 0"]
+    assert r.steps == "I J I I" and r.violations == ["amount > 0"]
     assert env.sheet == []
 
 
@@ -56,23 +56,23 @@ def test_both_skills_compile_and_the_caller_counts_the_callees_tokens(tmp_path):
     env = Env(tmp_path)
     env.fire(), env.fire()
     callee = next(s for s in env.runtime.specs if s.name == "ledger-append")
-    assert env.compiled(1) and env.compiled(3)
+    assert env.compiled(1) and env.compiled(4)
     assert env.runtime.stores["ledger-append"].row(callee.steps[0].hash)["code"]
     assert env.fire().tokens == 250                         # only the judgment step calls the model
 
 
 def test_compiled_caller_must_call_skills_like_the_interpreter(tmp_path):
-    env = Env(tmp_path, InvoiceLLM(step3_code=WRONG_LEDGER_STEP3))
+    env = Env(tmp_path, InvoiceLLM(record_code=WRONG_LEDGER_RECORD_STEP))
     env.fire(), env.fire()
-    assert env.compiled(1) and not env.compiled(3)          # it calls ledger-append with "ar": rejected
+    assert env.compiled(1) and not env.compiled(4)          # it calls ledger-append with "ar": rejected
 
 
 def test_blame_inside_a_caller_that_calls_a_skill(tmp_path):
     env = Env(tmp_path)
     env.fire(), env.fire()
-    env.plant(3, BAD_STEP3)
+    env.plant(4, BAD_RECORD_STEP)
     r = env.fire()
-    assert r.steps == "C J C → I R I" and r.evicted == [3]
+    assert r.steps == "C J C C → I R I I" and r.evicted == [4]
     assert len(env.sheet) == 3                              # one write, from the reference run
 
 
